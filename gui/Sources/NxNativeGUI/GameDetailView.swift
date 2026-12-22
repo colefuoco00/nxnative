@@ -31,6 +31,7 @@ struct GameDetailView: View {
     @State private var envSaveFeedback: String?
 
     @State private var cheatsOverview: CheatsOverview?
+    @State private var cheatImportError: String?
     @State private var saveSummary: SaveSummary?
     @State private var backupMessage: String?
 
@@ -39,13 +40,27 @@ struct GameDetailView: View {
     @State private var logRedOnly = false
     @State private var logSearch = ""
     @State private var missingSourcePath: String?
+    @State private var showingTrashConfirmation = false
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
     @State private var copiedBuildID: String?
+    @State private var isHoveringArtwork = false
+
+    private var currentGame: GameBundle {
+        state.games.first(where: { $0.id == game.id }) ?? game
+    }
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
+    }
+
+    private var isStopping: Bool {
+        state.stoppingGameIDs.contains(game.id)
+    }
+
+    private var isChangingIcon: Bool {
+        state.changingIconGameIDs.contains(game.id)
     }
 
     var body: some View {
@@ -92,14 +107,79 @@ struct GameDetailView: View {
         } message: {
             Text("\(game.name)'s saved source path does not exist:\n\(missingSourcePath ?? "")\n\nConnect the drive or choose its new location.")
         }
-        .onChange(of: showingPreviousLog) { _, _ in reloadLog() }
+        .alert("Could Not Import Cheat File", isPresented: Binding(
+            get: { cheatImportError != nil },
+            set: { if !$0 { cheatImportError = nil } }
+        )) {
+            Button("OK", role: .cancel) { cheatImportError = nil }
+        } message: {
+            Text(cheatImportError ?? "")
+        }
+        .alert("Unable to Change Icon", isPresented: Binding(
+            get: { state.iconChangeError != nil },
+            set: { if !$0 { state.iconChangeError = nil } }
+        )) {
+            Button("OK", role: .cancel) { state.iconChangeError = nil }
+        } message: {
+            Text(state.iconChangeError?.message ?? "")
+        }
+        .confirmationDialog("Move \(game.name) to Trash?", isPresented: $showingTrashConfirmation, titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                onBack()
+                state.trashGame(game)
+            }
+        } message: {
+            Text("\(game.appURL.path)\n\nMoves the .app bundle to the Trash. Your saves, cheats, and settings in Application Support are kept.")
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab == .logs {
+                reloadLog()
+            }
+        }
+        .onChange(of: showingPreviousLog) { _, _ in
+            if selectedTab == .logs {
+                reloadLog()
+            } else {
+                logSnapshot = nil
+            }
+        }
     }
 
     // MARK: - Header
 
     private var headerSection: some View {
         HStack(spacing: 16) {
-            GameArtworkView(iconURL: game.iconURL, size: 76)
+            Button {
+                if let imageURL = pickGameIconImage(for: currentGame.name) {
+                    state.changeIcon(of: currentGame, to: imageURL)
+                }
+            } label: {
+                GameArtworkView(
+                    iconURL: currentGame.iconURL,
+                    iconModificationDate: currentGame.iconModificationDate,
+                    revision: state.iconRevisions[currentGame.id] ?? 0,
+                    size: 76
+                )
+                .overlay {
+                    if isChangingIcon {
+                        RoundedRectangle(cornerRadius: 76 * 0.18, style: .continuous)
+                            .fill(.black.opacity(0.45))
+                            .overlay { ProgressView().controlSize(.small).colorScheme(.dark) }
+                    } else if isHoveringArtwork && state.canChangeIcon(currentGame) {
+                        RoundedRectangle(cornerRadius: 76 * 0.18, style: .continuous)
+                            .fill(.black.opacity(0.42))
+                            .overlay {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.canChangeIcon(currentGame))
+            .onHover { isHoveringArtwork = $0 }
+            .help("Change app icon…")
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
@@ -165,10 +245,12 @@ struct GameDetailView: View {
                     Button(role: .destructive) {
                         state.stopGame(game)
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        Label(isStopping ? "Force Stop" : "Stop", systemImage: "stop.fill")
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
+                    let rebuilding = state.isRebuilding(game)
+                    let queued = state.isRebuildQueued(game)
                     Button {
                         state.launchGame(game, showNativeLauncher: false)
                     } label: {
@@ -177,9 +259,8 @@ struct GameDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(rebuilding || isChangingIcon)
 
-                    let rebuilding = state.isRebuilding(game)
-                    let queued = state.isRebuildQueued(game)
                     Button {
                         switch state.rebuild(game) {
                         case .queued:
@@ -198,7 +279,7 @@ struct GameDetailView: View {
                               systemImage: "hammer")
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
-                    .disabled(rebuilding || queued)
+                    .disabled(rebuilding || queued || isChangingIcon)
                     .help(state.savedBuild(for: game).map { "Rebuild over this app with its saved build settings (input \($0.inputPath))" }
                           ?? "Choose this game's source folder or .nup file and rebuild over this app in place")
 
@@ -206,6 +287,13 @@ struct GameDetailView: View {
                         Button("Launch with Native Settings Window") {
                             state.launchGame(game, showNativeLauncher: true)
                         }
+                        .disabled(rebuilding || isChangingIcon)
+                        Button(isChangingIcon ? "Changing Icon…" : "Change Icon…") {
+                            if let imageURL = pickGameIconImage(for: currentGame.name) {
+                                state.changeIcon(of: currentGame, to: imageURL)
+                            }
+                        }
+                        .disabled(!state.canChangeIcon(currentGame))
                         Button("Reveal .app in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
                         }
@@ -216,13 +304,17 @@ struct GameDetailView: View {
                         Button("Open Screenshots Folder") {
                             openOrCreateDirectory(game.albumURL)
                         }
-                        if state.pinnedAppPaths.contains(game.id) {
-                            Divider()
+                        Divider()
+                        if state.canRemoveFromLibrary(game) {
                             Button("Remove from Library", role: .destructive) {
                                 state.removePinnedApp(game)
                                 onBack()
                             }
                         }
+                        Button("Move .app to Trash…", role: .destructive) {
+                            showingTrashConfirmation = true
+                        }
+                        .disabled(!state.canTrash(game))
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -299,7 +391,7 @@ struct GameDetailView: View {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
                             Picker("", selection: $selectedUserSlot) {
-                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
@@ -532,7 +624,7 @@ struct GameDetailView: View {
                     Toggle("Cheats Enabled (Master Switch)", isOn: Binding(
                         get: { !overview.masterSwitchOff },
                         set: { enabled in
-                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: game.cheatsURL, titleID: game.titleID)
+                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: overview.folderURL, titleID: game.titleID)
                             reloadCheats()
                         }
                     ))
@@ -548,7 +640,7 @@ struct GameDetailView: View {
                 }
 
                 Button {
-                    openOrCreateDirectory(game.cheatsURL)
+                    openOrCreateDirectory(effectiveCheatsFolder)
                 } label: {
                     Label("Open Cheats Folder", systemImage: "folder")
                 }
@@ -697,7 +789,7 @@ struct GameDetailView: View {
                 ContentUnavailableView(
                     "No Cheat Files",
                     systemImage: "wand.and.stars",
-                    description: Text("Import an Atmosphère \(fileHint) cheat file or drop files into ~/Library/Application Support/nxnative/\(game.titleID)/cheats/.")
+                    description: Text("Import an Atmosphère \(fileHint) cheat file or drop files into \(effectiveCheatsFolder.path).")
                 )
             }
         }
@@ -735,7 +827,7 @@ struct GameDetailView: View {
                             .disabled(saveSummary?.exists != true)
 
                             Button {
-                                openOrCreateDirectory(game.saveURL)
+                                openOrCreateDirectory(SaveAndLogInspector.resolveSaveURL(for: game))
                             } label: {
                                 Label("Reveal Save Folder", systemImage: "folder")
                             }
@@ -900,7 +992,7 @@ struct GameDetailView: View {
                     Toggle(isOn: Binding(get: { prewarmUpload }, set: { prewarmUpload = $0; game.preferences.prewarmUpload = $0 })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Contribute prewarm lists automatically")
-                            Text("Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.")
+                            Text("Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -913,10 +1005,15 @@ struct GameDetailView: View {
     }
 
     private func reloadAll() {
+        cheatImportError = nil
         reloadSettings()
         reloadCheats()
         saveSummary = SaveAndLogInspector.inspectSaves(for: game)
-        reloadLog()
+        if selectedTab == .logs {
+            reloadLog()
+        } else {
+            logSnapshot = nil
+        }
     }
 
     private func reloadSettings() {
@@ -945,8 +1042,13 @@ struct GameDetailView: View {
         envSaveFeedback = nil
     }
 
+    private var effectiveCheatsFolder: URL {
+        cheatsOverview?.folderURL ?? CheatsStore.resolveCheatsFolder(for: game)
+    }
+
     private func reloadCheats() {
-        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: game.cheatsURL, titleID: game.titleID)
+        let folder = CheatsStore.resolveCheatsFolder(for: game)
+        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: folder, titleID: game.titleID)
     }
 
     private func reloadLog() {
@@ -955,13 +1057,7 @@ struct GameDetailView: View {
     }
 
     private func filteredLogText(_ snap: LogSnapshot) -> String {
-        var lines = logRedOnly
-            ? snap.redLines
-            : snap.content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        if !logSearch.isEmpty {
-            lines = lines.filter { $0.localizedCaseInsensitiveContains(logSearch) }
-        }
-        return lines.joined(separator: "\n")
+        snap.filteredText(redOnly: logRedOnly, search: logSearch)
     }
 
     private func toggleCheat(buildFile: CheatBuildFile, entry: CheatEntry, enabled: Bool) {
@@ -996,8 +1092,13 @@ struct GameDetailView: View {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.plainText]
         if panel.runModal() == .OK, let url = panel.url {
-            _ = try? CheatsStore.importCheatFile(from: url, into: game.cheatsURL)
-            reloadCheats()
+            do {
+                _ = try CheatsStore.importCheatFile(from: url, into: effectiveCheatsFolder)
+                cheatImportError = nil
+                reloadCheats()
+            } catch {
+                cheatImportError = error.localizedDescription
+            }
         }
     }
 
@@ -1025,6 +1126,8 @@ struct GameDetailView: View {
                     .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
             }
             reloadSettings()
+            reloadCheats()
+            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
             envSaveFeedback = "Saved"
         } catch {
             envSaveFeedback = "Error: \(error.localizedDescription)"

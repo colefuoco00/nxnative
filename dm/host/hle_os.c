@@ -73,7 +73,11 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
 // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+uint64_t guest_ticks(void) {
+    uint64_t t = dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625;
+    dm_clock_ticks[dm_clock_reads & 3] = t;
+    return t;
+}
 __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
@@ -115,6 +119,7 @@ static void guest_wait_for(unsigned mask) {
 }
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
+__thread uint64_t dm_clock_ticks[4];
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
     if (!atomic_load(&g_gfz_wait)) return;
@@ -178,20 +183,20 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     static char *(*orig)(const char *);
     size_t n = name ? strlen(name) : 0;
     for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
+    if (g_is_arm32) return NULL;
     if (!orig && !(orig = guest_sym("getenv"))) return NULL;
     return orig(name);
 }
 
-// ---------- nn::mem::StandardAllocator::Allocate(size): Vanillaware's large blocks aligned to 64 KB (profile key alloc_big_align) ----------
+// ---------- nn::mem::StandardAllocator::Allocate(size): large blocks aligned to 64 KB ----------
 // 13 Sentinels 1.10's own malloc (main 4b632573…, main+0x310550) is StandardAllocator::Allocate(size). It gets the storage of a GPU memory pool from malloc rounded only to 4 KB (main+0x3073b8),
 //   then cuts three ring heaps out of the pool at 64 KB alignment relative to the GPU address (main+0x30c118), and the pool size is exactly their sum (main+0x307adc). On the Switch a pool's GPU address is aligned to a big page;
 //   the host's GPU address is the CPU address, which is only 4 KB aligned, so up to 60 KB is lost at the start, the third ring heap (16 MB, used by the main thread's allocations while a command buffer is recorded) does not fit and keeps base 0,
 //   and the first allocation while recording writes through a null pointer (main+0x2fa9a0, when the prologue enters its first battle).
 // Unicorn Overlord 1.05 (main c841ffe2…), the same engine: operator new (main+0x5a55d4) takes the calling thread's ring heap (bump allocator main+0x5b8504: cursor +0x20 starts at the base) and one kept base 0.
 //   Past the title screen the first allocation from it returned 0, which operator new's null check skipped, and the next returned 0x200; its constructor (main+0x5a3224 via main+0x4c754) wrote to 0x268.
-//   With the profile key, allocations of 64 KB or more are aligned to 64 KB (Allocate(size, 0x10000)), which puts the pool storage on a 64 KB boundary. Other games forward unchanged
+//   Allocations of 64 KB or more are always aligned to 64 KB (Allocate(size, 0x10000)), putting pool storage on a 64 KB boundary for every game under the host's GPU = CPU address space.
 static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, size_t);
-static int g_sa_big_align;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
 static void sa_init(void) {
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
@@ -200,10 +205,8 @@ static void sa_init(void) {
         if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
     }
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
-    g_sa_big_align = DM_GAME_ALLOC_BIG_ALIGN;
-    if (g_sa_big_align) LOG("StandardAllocator::Allocate: allocations ≥ 64 KB are 64 KB aligned (game profile alloc_big_align: memory pool storage, see hle_os.c)");
 }
-HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed straight to the SDK; with the profile's alloc_big_align (13 Sentinels, Unicorn Overlord) allocations ≥ 64 KB are 64 KB aligned (memory pool start)", void *, h_mem_SAAllocate, void *self, size_t size) {
+HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
     pthread_once(&g_sa_once, sa_init);
-    return g_sa_big_align && size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+    return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
 }

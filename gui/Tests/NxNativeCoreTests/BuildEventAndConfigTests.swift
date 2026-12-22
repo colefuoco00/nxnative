@@ -64,6 +64,8 @@ final class BuildEventAndConfigTests: XCTestCase {
         macCfg.keysPath = "/Keys/prod.keys"
         macCfg.platform = .macApp
         macCfg.outputPath = "/Applications/Wonder.app"
+        macCfg.exefsPatchesDir = "/Mods/WonderExeFS"
+        macCfg.romfsOverlayDir = "/Mods/WonderRomFS"
         macCfg.seenShadersOnly = true
         macCfg.prebakePipelines = false
         macCfg.enableMotion = false
@@ -75,6 +77,10 @@ final class BuildEventAndConfigTests: XCTestCase {
         XCTAssertTrue(macArgs.contains("mac-app"))
         XCTAssertTrue(macArgs.contains("--progress"))
         XCTAssertTrue(macArgs.contains("json"))
+        XCTAssertTrue(macArgs.contains("--exefs-patches"))
+        XCTAssertEqual(macArgs[macArgs.firstIndex(of: "--exefs-patches")! + 1], "/Mods/WonderExeFS")
+        XCTAssertTrue(macArgs.contains("--romfs-overlay"))
+        XCTAssertEqual(macArgs[macArgs.firstIndex(of: "--romfs-overlay")! + 1], "/Mods/WonderRomFS")
         XCTAssertTrue(macArgs.contains("--seen-shaders"))
         XCTAssertTrue(macArgs.contains("--no-prebake"))
         XCTAssertTrue(macArgs.contains("--no-motion"))
@@ -97,6 +103,32 @@ final class BuildEventAndConfigTests: XCTestCase {
         XCTAssertTrue(iosArgs.contains("--shader-files"))
         XCTAssertTrue(iosArgs.contains("--no-show-fps"))
         XCTAssertFalse(iosArgs.contains("-k"))
+        XCTAssertFalse(iosArgs.contains("--program"))
+        XCTAssertFalse(iosArgs.contains("--expect-title-id"))
+
+        // Explicit program 0, nonzero program, and non-persisted expectedTitleID
+        var progZero = BuildJobConfig()
+        progZero.inputPath = "/Games/Edition.nup"
+        progZero.program = 0
+        let p0Args = progZero.buildArguments(scriptPath: "/repo/scripts/build_ipa_from_nsp.py", expectedTitleID: "0100F00000010000")
+        XCTAssertTrue(p0Args.contains("--program"))
+        XCTAssertEqual(p0Args[p0Args.firstIndex(of: "--program")! + 1], "0")
+        XCTAssertTrue(p0Args.contains("--expect-title-id"))
+        XCTAssertEqual(p0Args[p0Args.firstIndex(of: "--expect-title-id")! + 1], "0100F00000010000")
+
+        var progTwo = BuildJobConfig()
+        progTwo.inputPath = "/Games/Edition.nup"
+        progTwo.program = 2
+        let p2Args = progTwo.buildArguments(scriptPath: "/repo/scripts/build_ipa_from_nsp.py")
+        XCTAssertEqual(p2Args[p2Args.firstIndex(of: "--program")! + 1], "2")
+        XCTAssertFalse(p2Args.contains("--expect-title-id"))
+
+        let encoded = try? JSONEncoder().encode(progZero)
+        let decoded = encoded.flatMap(BuildJobConfig.decodeLenient)
+        XCTAssertEqual(decoded?.program, 0)
+        if let encoded, let json = String(data: encoded, encoding: .utf8) {
+            XCTAssertFalse(json.contains("expect"))
+        }
     }
 
     func testBuildRunnerStreamsJSONEventsAndExitsCleanly() throws {

@@ -1,4 +1,4 @@
-# The Legend of Zelda: Ocarina of Time (Switch 2, update v131072)
+# The Legend of Zelda: Ocarina of Time (Switch 2: the v131072 NUP's update 1.1.1, and the 1.1.3 NUP)
 # Nintendo EPD's engine (sead / agl / gsys, Phive; project Owl, the Tears of the Kingdom engine's file layout), SDK 22.2.8 built for the Switch 2 (Ounce), NVN2 (Ampere shaders); modules main + subsdk0 (movie) + sdk.
 # Packed from a NUP container (scripts/pack_nup.py). Shaders: Shader/*.Nin_Ounce_NVN2.bfsha.zs (BNSH with Ampere code).
 
@@ -16,6 +16,9 @@ pad_theme	glass
 
 # ---- Versions ----
 build	v131072	1.1.1	main=e0f3ccfaf50065ae4ea01eb5aeb13b1a	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
+# v0 is the 1.1.3 NUP: one base package holding the whole updated game (its header says v262144), and a NUP's base package is v0 whatever its header says.
+# 1.1.3 rebuilt main only; its subsdk0 and sdk are v131072's. The v131072 NUP's own base (1.0.0, main 33fa6c2c) packs as v0 too when chosen alone, and is not registered
+build	v0	1.1.3	main=b28817987aebb30dd74f48b5868d0847	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
 package	v131072
 shader_versions	v131072
 
@@ -34,7 +37,7 @@ zip_store	.zs:.bwav:.webm:.metallib
 # HookLink VX1rc_6: 16 GB. After long sessions of area changes (teleporting) the game had mapped up to +7.75 GB of the 8 GB on an iPhone 18 Pro Max (VX1rc_4, rc_5: 6.5-7.25 GB
 # held), and the Master Sword's cutscene waited on its white screen again with nothing refused: the address space, not the memory, ran out. Addresses cost nothing until mapped (the
 # guest files are sparse); mem_reserve grows by the same 8 GB, so the heap region stays 8 GB
-# nxnative main (2026-11-22) uses 8 GiB and the map limit on: at 4 GiB the Chamber of Sages transition ran out of room for a 50 MiB region (#3103). HookLink keeps 16 GB and the limit off (the Master Sword, VX1rc_6)
+# nxnative main (2026-11-22) uses 8 GiB and the map limit on: at 4 GiB the Chamber of Sages transition ran out of room for a 50 MiB region (#3103). HookLink keeps 16 GB and the limit off (the Master Sword, VX1rc_6); main retired the key on 2026-12-15 (the limit for every game), HookLink keeps it (game.py)
 mem_reserve	0x620000000
 mem_alias	0x400000000
 mem_map_limit	off
@@ -52,13 +55,8 @@ shader_note	Ocarina of Time shaders
 fps_target	60
 
 # ---- Graphics ----
-# iPhone 18 Pro Max: hybrid pipelines, so first-seen pipelines stop freezing the game; the archive is built for its GPU
-pso_mtl4	on
-pso_gpu	applegpu_g19p
-draw_barriers	game
-# As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
-tex_flush_upload	on
-tex_dirty_upload	on
+# HookLink X6: pso_mtl4 / pso_gpu, draw_barriers game and tex_flush_upload / tex_dirty_upload are retired keys: nxnative main makes them the default for every game (Metal 4
+# pipelines on iOS, the game's own barriers, CPU-written textures uploaded); the builder passes --gpu for the pipeline archive
 # At 30 fps an iPhone lowers the GPU clock until the work fills most of the frame (iPhone 18 Pro at render scale 0.25: GPU p50 12 ms at 60 fps, 29-30 ms at 30, p95 33-38 ms;
 # log 60: 195 of 300 frames over 33.3 ms, p99 64 ms, 109 payback steps of 3 in 40 s). Three things make the 30 steady:
 # present snapshots, so the game's swapchain texture is free at once and its CPU work overlaps the GPU's instead of starting on the link's tick (log 60 had them off: frame

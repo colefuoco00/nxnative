@@ -172,6 +172,13 @@ static uint32_t buf_max_res(int *w, int *h, int *fixed) {
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
     return r;
 }
+// The docked TV's resolution for a Switch 2 game (nn::oe::GetDefaultDisplayResolution, hle_oe.c): the tier QueryDisplayBufferMaxResolution and ListDisplays report. 0 when not docked.
+int dm_vi_docked_res(int *w, int *h) {
+    if (dm_opmode() != 1) return 0;
+    int dw, dh, fixed; uint32_t r = buf_max_res(&dw, &dh, &fixed);
+    if (r > 3) return 0;
+    if (w) *w = k_buf_max_res[r][0]; if (h) *h = k_buf_max_res[r][1]; return 1;
+}
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
 //   name[0x40], bool has a layer limit at +0x40, then u64 layer count limit, largest layer width and height. One display, "Default", as Horizon lists for an application.
 // Star Fox sizes its docked window from the largest layer and clamps it to QueryDisplayBufferMaxResolution. Both replies use the same tier for Switch 2.
@@ -215,6 +222,7 @@ HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR
 #ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int nvn_vrr_available(void) { return 0; }   // hle_nvn.c; builds without NVN have no VRR
 __attribute__((weak)) void nvn_vrr_set(int fps) { (void)fps; }
+__attribute__((weak)) void nvn_ext_swap_ticks_set(unsigned ticks) { (void)ticks; }
 #endif
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: supported when DM_VRR is enabled on a >=120 Hz VRR Mac screen (or DM_VRR=force)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp;
@@ -248,18 +256,26 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
     if (out) *out = (uint32_t)nvn_vsync_hz();
     return RES_OK;
 }
-// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR). Donkey Kong Bananza passes (1, fps) for 40 to 60 fps (main+0x2049a8, main+0x2038d0).
-// When VRR is supported that rate paces presentation (hle_nvn.c); otherwise, or with another first argument, NVN's swap interval stays in effect.
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces presentation while VRR is enabled", Result, h_vi_ExtSwap,
+// The extended swap interval requests one present every `a` ticks of a `b`-Hz base clock (rate `b / a` fps).
+// Donkey Kong Bananza passes (1, fps) for 40..60 fps when VRR is enabled (main+0x2049a8, main+0x2038d0).
+// FINAL FANTASY VII REMAKE INTERGRADE passes (syncInterval, 120) — e.g. (4, 120) for 30 fps — alongside nvnWindowSetPresentInterval(4)
+// even when VRR and 120 Hz are off (main+0x64d4e0): without converting the 120 Hz base clock to 60 Hz vsyncs, NVN interval 4 paces at 15 fps.
+// When VRR is supported, the rate `b / a` paces presentation; for fixed refresh keep the interval in 120 Hz ticks so (1,120) and (2,120) stay distinct
+// until the screen rate is known (kept across SetDisplayVrrCapability(false), cleared by ClearLayerExtendedSwapInterval or b <= 60).
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces VRR or fixed refresh in 120 Hz ticks", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
     (void)layer;
-    int avail = nvn_vrr_available(), use = avail && a == 1 && b > 0 && b <= 120;
+    int avail = nvn_vrr_available();
+    int vrr_fps = 0;
+    if (avail && b > 0 && b <= 120 && (a == 1 || (b > 60 && a > 0 && b / a >= 1))) vrr_fps = b / a;
+    unsigned ticks = (a > 0 && b > 60 && b <= 120) ? ((uint64_t)a * 120 + b - 1) / b : 0;
     static atomic_int once;
-    if (!use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
-    nvn_vrr_set(use ? b : 0);
+    if (!vrr_fps && !ticks && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    nvn_vrr_set(vrr_fps);
+    nvn_ext_swap_ticks_set(ticks);
     return RES_OK; }
 HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
-    (void)layer; nvn_vrr_set(0); return RES_OK; }
+    (void)layer; nvn_vrr_set(0); nvn_ext_swap_ticks_set(0); return RES_OK; }
 // With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
 // the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
 // Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are

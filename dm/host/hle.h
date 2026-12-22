@@ -56,6 +56,7 @@ void guest_clock_freeze(int on);
 void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation
 const char *dm_system_dir(char *buf, size_t n) __attribute__((warn_unused_result));   // hle_fs.c: $DM_SYSTEM_DIR, default $DM_ROOT/run/platform/system; buf is fallback scratch only, use the return value
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
+extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
 
 // Forced takeover: even if the SDK module has a definition, all references to that symbol at load time (JUMP_SLOT/GLOB_DAT/ABS64) are resolved to the host implementation.
 // Used only for the service-layer nn:: (service clients of fs/oe/aoc/pctl...); the SDK's libc++ and nn::os internals do not go into this table.
@@ -127,8 +128,12 @@ typedef struct { const char *name; sf_answer answer; } sf_service_ent;
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
 void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
+// Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection, hle_oe.c):
+// returns 0 when the game holds no exit lock (quit at once); 1 when message 4 (Exit) was queued (once) and done() will run when the game leaves the section
+int dm_oe_request_exit(void (*done)(void));
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
 // that. DM_APPLET("name"); first in the stand-in's body holds the game out of focus until the body returns, notifying 15 on the way in and out (hle_oe.c). Not for stand-ins that
 // report the applet could not start (RES_FAIL cuts): those never had an applet open
@@ -141,10 +146,13 @@ static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_ap
 extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_hz() != 0, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped; NULL when the build has none
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
 int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing (the fastest video decoder that handed out a picture in the last half second), 0 when none: the frame step follows it
-void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none
+void dm_movie_present(uint64_t presents, int target);   // hle_movie.c: one frame presented at the configured target (30 / 40 / 60 / 120, 0 = none): a 50+ fps video lifts a lower target only once starved by it
+void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz, uint64_t dec_ns);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none; dec_ns: decode time spent waiting for this picture (0 when already decoded ahead)
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
 void dm_audio_suspend(int on);
 void dm_audio_pause(int on);
+void dm_audio_mute_set(int on);
+int dm_audio_muted(void);
 void dm_audren_pause(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)

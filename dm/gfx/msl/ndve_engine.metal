@@ -307,10 +307,14 @@ kernel void resample_lite(constant RsConst &cc [[buffer(3)]], texture2d<float, a
     dst.write(float4(k * 0.0039215688593685626983642578125f, 1.0f), uint2(g.x, yo));
 }
 
-// DM_NDVE_ENGINE=check: the game's image against the engine's, texel by texel: n[0] the texels that differ, n[1] the largest difference of a component (1/1023 of its range)
+// DM_NDVE_ENGINE=check: the game's image against the engine's, texel by texel: n[0] the texels that differ at all, n[1] those that differ by more than 1/255 in a
+// component, n[2] the largest difference of a component (1/1023 of its range)
 kernel void cmp_img(texture2d<float, access::read> a [[texture(0)]], texture2d<float, access::read> b [[texture(1)]], device atomic_uint *n [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= a.get_width() || g.y >= a.get_height()) return;
     const float4 d = abs(a.read(g) - b.read(g));
     const float m = max(max(d.x, d.y), max(d.z, d.w));
-    if (m != 0.0f) { atomic_fetch_add_explicit(&n[0], 1u, memory_order_relaxed); atomic_fetch_max_explicit(&n[1], uint(rint(m * 1023.0f)), memory_order_relaxed); }
+    if (m == 0.0f) return;
+    atomic_fetch_add_explicit(&n[0], 1u, memory_order_relaxed);
+    if (m > 1.0f / 255.0f) atomic_fetch_add_explicit(&n[1], 1u, memory_order_relaxed);
+    atomic_fetch_max_explicit(&n[2], uint(rint(m * 1023.0f)), memory_order_relaxed);
 }

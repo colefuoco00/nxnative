@@ -17,7 +17,7 @@ static tex_t target(pool_t *pool, uint64_t serial, int64_t off, unsigned w) {
     nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t); return t;
 }
 static void submissions(int n) { for (int i = 0; i < n; i++) { mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); } dispatch_sync(g_feedback_q, ^{}); defer_drain(); }
-static int in_table(id<MTLTexture> t) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(t); pthread_mutex_unlock(&g_smu); return r; }   // the sharing table holds it (nvn_owner.m)
+static int in_table(id<MTLTexture> t) { os_unfair_lock_lock(&g_smu); int r = own_shared_locked(t); os_unfair_lock_unlock(&g_smu); return r; }   // the sharing table holds it (nvn_owner.m)
 
 int main(int argc, char **argv) { @autoreleasepool {
     int off = argc > 1 && !strcmp(argv[1], "off");

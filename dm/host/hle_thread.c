@@ -57,6 +57,7 @@ typedef struct event { int signaled; int refs; } event_t;
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    uint32_t init_fpcr, init_fpsr;   // Creator's FPU status captured at CreateThread (Horizon's KThreadContext::CloneFpuStatus), restored before dm_thread_enter
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
@@ -82,7 +83,7 @@ typedef struct thr {
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
-    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the step signature at the last two steps (a run lasts while no other SVC comes between two steps and the signature matches one of the last two); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, yrun_tsig, yrun_tsig2, poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the step signature at the last two steps (unmasked and with live clock-tick registers masked; a run lasts while no other SVC comes between two steps and the signature matches one of the last two); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
     uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
@@ -116,10 +117,8 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // into G still held and slept again on it (Breath of the Wild's main thread on the Mac: _pthread_mutex_firstfit_lock_slow under its cond_wait, 5-7% of its busy time).
 // wake() queues the thread on its waker's short list (t_wdef; past WDEF it signals at once), g_unlock signals the list after the unlock, and g_cond_wait, which can only let
 // G go inside the wait, first lets it go and returns as a spurious wakeup. thr_free waits out a signal still in flight to the thread it frees (sig_pend).
-// DM_WAKE_UNLOCKED=0 signals under G, as before
 enum { WDEF = 8 };
 static __thread struct thr *t_wdef[WDEF]; static __thread int t_nwdef;
-static int g_wake_unlocked = 1;
 static inline void wake_signal(struct thr *t) { pthread_cond_signal(&t->cv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
 static inline void g_lock(void) {
     pthread_mutex_lock(&G);
@@ -343,7 +342,7 @@ static void note_runnable(thr_t *t) {
 }
 // Holding G: signal t's condition once this hold of G ends (g_unlock / g_cond_wait), or now when the list is full
 static void wake_queue(thr_t *t) {
-    if (g_wake_unlocked && t_nwdef < WDEF) { atomic_fetch_add_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[t_nwdef++] = t; }
+    if (t_nwdef < WDEF) { atomic_fetch_add_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[t_nwdef++] = t; }
     else pthread_cond_signal(&t->cv);
 }
 static void wake(thr_t *t, int64_t res) {
@@ -467,6 +466,14 @@ static void *thread_main(void *p) {
               LOG("background thread %#x %s (priority %d): QoS utility (qos_background / DM_QOS_BG)", t->handle, gn, t->prio); break; }
           q += k; if (*q == ',') q++;
       } }   // the guest's name (set before StartThread) for sample / Instruments
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
+#endif
+    if (g_is_arm32) {
+        arm32_thread_init((uint32_t)(t->stack_top - (uintptr_t)g_guest32_base));
+        arm32_call((uint32_t)(t->entry - (uintptr_t)g_guest32_base), (uint32_t)t->arg, 0, 0, 0);
+        die("guest32 thread entry returned");
+    }
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -579,9 +586,10 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
     }
 }
 
-// DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every guest thread once per stall: priority, core and
-// mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25
-// when it runs guest code), read with the thread suspended for a moment. At most 24 stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
+// DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every non-idle host thread (state and frame-pointer
+// chain, symbolized by dladdr) and every guest thread once per stall: priority, core and mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the
+// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25 when it runs guest code), read with each thread suspended for a moment. At most 24
+// stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
 _Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
     uint32_t handle, svc; int prio, core, rs, sleeping, host_work, wkind;
@@ -625,7 +633,7 @@ static void hitch_log(const hitch_t *h) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;
             if (m) { q += (size_t)snprintf(w + q, n - q, " %s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base)); g++; }
             else if (k > 5) continue;
-            else if (dladdr((void *)a, &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
+            else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
             else q += (size_t)snprintf(w + q, n - q, " %#llx", (unsigned long long)a);
         }
     }
@@ -634,20 +642,91 @@ static void hitch_log(const hitch_t *h) {
         kinds[h->wkind], (unsigned long long)h->waddr, (unsigned long long)h->wkey, h->sleeping ? " sleeping" : "", h->host_work ? " host-work" : "", h->rs, h->svc, m ? m->name : "?",
         (unsigned long long)(m ? h->lr - (uint64_t)m->base : h->lr), w);
 }
+// Host threads (queue replay, encode, present, display link, movie, audio, active GCD/UI threads): enumerated with task_threads outside G (so we never hold G across a host
+// thread's suspension) and excluding active guest ports and this thread. Between thread_suspend and thread_resume only Mach calls and vm_read_overwrite run, as in hitch_grab
+typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t pc[56]; } hitch_host_t;
+static int hitch_host_grab(hitch_host_t *hh, int max) {
+    mach_port_t gp[256]; int ng = 0;
+    g_lock(); for (thr_t *t = g_all; t && ng < 256; t = t->all) if (t->mport && !t->exited) gp[ng++] = t->mport; g_unlock();
+    thread_act_array_t ths = NULL; mach_msg_type_number_t nth = 0;
+    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS) return 0;
+    mach_port_t self = mach_thread_self(); int k = 0;
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+        mach_port_t p = ths[i]; int skip = p == self;
+        for (int j = 0; !skip && j < ng; j++) if (gp[j] == p) skip = 1;
+        if (!skip && k < max) {
+            thread_extended_info_data_t ei; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
+            int have_ei = thread_info(p, THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c) == KERN_SUCCESS;
+            hitch_host_t *h = &hh[k]; memset(h, 0, sizeof *h); h->port = p; h->rs = have_ei ? ei.pth_run_state : -1;
+            if (have_ei && ei.pth_name[0]) {
+                size_t nl = strnlen(ei.pth_name, sizeof ei.pth_name);
+                if (nl >= sizeof h->name) nl = sizeof h->name - 1;
+                memcpy(h->name, ei.pth_name, nl); h->name[nl] = 0;
+            }
+            if (thread_suspend(p) == KERN_SUCCESS) {
+                arm_thread_state64_t st; c = ARM_THREAD_STATE64_COUNT;
+                if (thread_get_state(p, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+                    uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st), fp = __darwin_arm_thread_state64_get_fp(st);
+                    h->pc[h->np++] = pc;
+                    int dedup = 0;
+                    if (lr) { h->pc[h->np++] = lr; dedup = 1; }
+                    while (h->np < 56) {
+                        uint64_t fr[2]; vm_size_t got = 0;
+                        if (!fp || vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) || got != 16 || fr[0] <= fp) break;
+                        if (fr[1] && !(dedup && fr[1] == lr)) h->pc[h->np++] = fr[1];
+                        dedup = 0;
+                        fp = fr[0];
+                    }
+                }
+                thread_resume(p); k++;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), p);
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    vm_deallocate(mach_task_self(), (vm_address_t)ths, nth * sizeof *ths);
+    return k;
+}
+static int hitch_host_format(const hitch_host_t *h, char *out, size_t out_n) {
+    if (!out_n) return 0;
+    size_t q = 0;
+    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d at:", h->name, h->rs)
+                         : snprintf(out, out_n, "  host %#x state %d at:", h->port, h->rs);
+    if (hdr > 0) q = (size_t)hdr < out_n ? (size_t)hdr : out_n - 1;
+    for (int k = 0; k < h->np && q + 100 < out_n; k++) {
+        uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di = {0}; int n = 0;
+        if (m) n = snprintf(out + q, out_n - q, " %.32s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base));
+        else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname && strcmp(di.dli_sname, "<redacted>") != 0) {
+            if (k == 0 && !h->name[0] && !strcmp(di.dli_sname, "__workq_kernreturn")) return 0;   // idle unnamed GCD pool worker
+            n = snprintf(out + q, out_n - q, " %.44s", di.dli_sname);
+        } else if (di.dli_fname && *di.dli_fname) {
+            const char *sl = strrchr(di.dli_fname, '/'), *im = sl && sl[1] ? sl + 1 : di.dli_fname;
+            n = snprintf(out + q, out_n - q, " %.44s+%#lx", im, (unsigned long)(a - (uint64_t)di.dli_fbase));
+        } else n = snprintf(out + q, out_n - q, " %#llx", (unsigned long long)a);
+        if (n > 0) q += (size_t)n < out_n - q ? (size_t)n : out_n - q - 1;
+    }
+    return 1;
+}
+static void hitch_host_log(const hitch_host_t *h) {
+    char line[4096];
+    if (hitch_host_format(h, line, sizeof line)) LOG("%s", line);
+}
 static void *hitch_main(void *arg) {
     pthread_setname_np("dm hitch dump");
     const char *e = arg; uint64_t lim = (uint64_t)atoi(e) * 1000000ull, seen = 0, skip = 0; int n = 0;
     if (strchr(e, ':')) skip = (uint64_t)atoi(strchr(e, ':') + 1) * 1000000000ull;
     extern uint64_t g_t0_ns;
     static hitch_t hs[256];
+    static hitch_host_t hh[64];
     while (n < 24) {
         { struct timespec ts = {0, 2000000}; nanosleep(&ts, 0); }
         uint64_t p = atomic_load(&dm_present_ns), now = now_ns();
         if (!p || p == seen || now - p < lim || now - g_t0_ns < skip) continue;
         seen = p; n++;
-        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
-        int nt = 0;
+        int nh = hitch_host_grab(hh, 64), nt = 0;
         g_lock(); for (thr_t *t = g_all; t && nt < 256; t = t->all) if (t->started && !t->exited) hitch_grab(t, &hs[nt++]); g_unlock();
+        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
+        for (int k = 0; k < nh; k++) hitch_host_log(&hh[k]);
         for (int k = 0; k < nt; k++) hitch_log(&hs[k]);
     }
     return NULL;
@@ -655,7 +734,7 @@ static void *hitch_main(void *arg) {
 static void hitch_init(void) {
     const char *e = getenv("DM_HITCH_DUMP"); if (!e || atoi(e) <= 0) return;
     pthread_t th; pthread_create(&th, NULL, hitch_main, (void *)e); pthread_detach(th);
-    LOG("DM_HITCH_DUMP=%s: the guest threads are logged when no frame is presented for that many ms", e);
+    LOG("DM_HITCH_DUMP=%s: host and guest threads are logged when no frame is presented for that many ms", e);
 }
 static void yield_spin_init(void);
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
@@ -664,7 +743,6 @@ uint32_t svc_thread_main_init(void) {
     qos_map_init();
     yield_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
-    { const char *e = getenv("DM_WAKE_UNLOCKED"); if (e) g_wake_unlocked = atoi(e) != 0; }
     pause_install();
     hitch_init();
     thr_t *t = calloc(1, sizeof *t);
@@ -682,6 +760,19 @@ uint32_t svc_thread_main_init(void) {
     pthread_setname_np("0x1001 main thread");
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
     return t->handle;
+}
+// Register a host-spawned pthread (e.g. dm_guest_thread_spawn on 32-bit ARM) as a host-owned guest thread
+// so re-entrant SDK calls (nn::os::SignalEvent, locks, etc.) can invoke Horizon SVCs on it cleanly.
+void dm_thread_register_host(int prio) {
+    thr_t *t = calloc(1, sizeof *t); if (!t) die("host thread calloc");
+    pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
+    t->started = t->entered = t->host_owned = 1;
+    t->prio = prio; t->core = 0; t->mask = 1;
+    t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
+    t->born_ns = now_ns();
+    g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
+    pthread_setspecific(g_keythr, t);
+    guest_thread_init(); guest_thread_set_handle(t->handle);
 }
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
@@ -960,7 +1051,7 @@ void svc_thread_dump(void) {
                     for (int k = 0; k < npc && p < (int)sizeof line - 80; k++) {
                         uint64_t pc = pcs[k];
                         Dl_info di = {0}; module_t *m = module_of((void *)pc);
-                        int have = !m && dladdr((void *)pc, &di);
+                        int have = !m && dladdr((void *)(k && pc ? pc - 1 : pc), &di);
                         if (m) p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
                         else if (have && di.dli_sname && strcmp(di.dli_sname, "<redacted>") != 0) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));
                         else if (have && di.dli_fname && *di.dli_fname) { const char *sl = strrchr(di.dli_fname, '/'); const char *im = (sl && sl[1]) ? sl + 1 : di.dli_fname; p += snprintf(line + p, sizeof line - p, " %s+%#lx(%#llx)", im, (unsigned long)(pc - (uint64_t)di.dli_fbase), (unsigned long long)pc); }
@@ -1097,16 +1188,39 @@ static uint64_t yield_sig(const uint64_t *regs) {
     for (int i = 19; i <= 28; i++) sig = fnv_mix(sig, regs[i]);
     return sig;
 }
+// Same signature with callee-saved registers holding recent guest_ticks() values replaced by a fixed sentinel. A poll loop that times its own yields
+// (UE4 FNvnGPUProfiler: t0 = GetSystemTick(); SleepThread(0); stat += GetSystemTick() - t0) keeps those ticks live in x19–x28 across the SVC, which
+// otherwise looks like progress on every iteration and defeats the yield back-off (FFVII Remake RHIThread: 21M yields / 300 frames, +3.2 W CPU).
+static uint64_t yield_sig_ticks(const uint64_t *regs, int *masked) {
+    uint64_t sig = 0xcbf29ce484222325ull;
+    int m = 0;
+    for (int i = 19; i <= 28; i++) {
+        uint64_t v = regs[i];
+        if (v && (v == dm_clock_ticks[0] || v == dm_clock_ticks[1] || v == dm_clock_ticks[2] || v == dm_clock_ticks[3])) {
+            v = 0x5449434b5449434bull;
+            m = 1;
+        }
+        sig = fnv_mix(sig, v);
+    }
+    if (masked) *masked = m;
+    return sig;
+}
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 static void thr_yield(thr_t *me, const uint64_t *regs) {
     if (!me) { sched_yield(); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
+    int clk_read = dm_clock_reads != me->yrun_clk;
+    int masked = 0;
+    uint64_t tsig = clk_read ? yield_sig_ticks(regs, &masked) : sig;
     int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
     int moved = same && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two steps
-    int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
-    me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
+    int tick_poll = 0;
+    if (moved && clk_read && masked && (me->yrun_tsig == tsig || me->yrun_tsig2 == tsig)) { moved = 0; tick_poll = 1; }
+    int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && clk_read && !tick_poll;   // consecutive yields whose pass read the clock
+    me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1;
+    me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_tsig2 = me->yrun_tsig; me->yrun_tsig = tsig; me->yrun_clk = dm_clock_reads;
     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) yield_for(me, y0 - me->yrun_t0, 0);
+    else if (!moved) yield_for(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0);
     me->poll_ret = now_ns();
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }
@@ -1335,9 +1449,18 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
+#if defined(__aarch64__)
+        // Horizon's svcCreateThread clones the creator's FPCR and FPSR onto the new thread (KThreadContext::CloneFpuStatus);
+        // Darwin's pthread_create starts every thread with FPCR = 0, dropping flush-to-zero (FZ) on worker threads spawned after main sets it.
+        uint64_t init_fpcr = 0, init_fpsr = 0;
+        __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(init_fpcr), "=r"(init_fpsr));
+#endif
         thr_t *t = calloc(1, sizeof *t);
         pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
+#if defined(__aarch64__)
+        t->init_fpcr = (uint32_t)init_fpcr; t->init_fpsr = (uint32_t)init_fpsr;
+#endif
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
         t->prio = (int)regs[4]; t->core = (int)regs[5] >= 0 ? (int)regs[5] : 0; t->mask = 1ull << t->core;
@@ -1684,11 +1807,21 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
-    uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-    uint32_t (*getw)(const void *) = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
-    uint32_t r = create(ev, autoclear, 1);
-    if (r) die("CreateSystemEvent failed %#x", r);
-    wh = getw(ev);
+    if (g_is_arm32) {
+        void *c_p = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+        void *g_p = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+        if (!c_p || !g_p) die("CreateSystemEvent/GetWritableHandleOfSystemEvent missing (arm32)");
+        uint32_t ev32 = (uint32_t)((uintptr_t)ev - (uintptr_t)g_guest32_base);
+        uint32_t r = arm32_call((uint32_t)((uintptr_t)c_p - (uintptr_t)g_guest32_base), ev32, (uint32_t)autoclear, 1, 0);
+        if (r) die("CreateSystemEvent failed %#x", r);
+        wh = arm32_call((uint32_t)((uintptr_t)g_p - (uintptr_t)g_guest32_base), ev32, 0, 0, 0);
+    } else {
+        uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+        uint32_t (*getw)(const void *) = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+        uint32_t r = create(ev, autoclear, 1);
+        if (r) die("CreateSystemEvent failed %#x", r);
+        wh = getw(ev);
+    }
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;
@@ -1699,7 +1832,8 @@ void hle_destroy_system_event(void *ev) {   // Must be called on a guest thread 
     if (!pthread_getspecific(g_keythr)) die("hle_destroy_system_event must be called on a guest thread");
     void (*destroy)(void *) = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
     if (!destroy) die("nn::os::DestroySystemEvent missing");
-    destroy(ev);
+    if (g_is_arm32) arm32_call((uint32_t)((uintptr_t)destroy - (uintptr_t)g_guest32_base), (uint32_t)((uintptr_t)ev - (uintptr_t)g_guest32_base), 0, 0, 0);
+    else destroy(ev);
 }
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end
     g_lock();

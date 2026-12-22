@@ -1,6 +1,6 @@
 // kid-with-sword-remake L9.7: a new render target is zeroed by the clear of the pass that first attaches it (tex_zero_fill_rt, zp_take, zp_close in nvn_mtl.m), not by a copy.
 // Through the public NVN interface: a target drawn into only in part (a scissored clear, drawn in the pass) reads zero outside the scissor; a target the game clears whole takes
-// the game's colour; a new depth target reads zero outside its scissored clear. Run with DM_NVN_ZERO_BY_CLEAR=0 too (the copy), which must give the same pixels
+// the game's colour; a new depth target reads zero outside its scissored clear (HookLink's test of nxnative main's port since X6, which has no switch to turn it off)
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -74,7 +74,7 @@ int main(void) { @autoreleasepool {
     memset(texture_bytes, 0, sizeof texture_bytes);
     pool_init(&texture_pool, texture_bytes, sizeof texture_bytes);
     require(P(nvnCommandBufferInitialize)(&command, &device), "command buffer");
-    int by_clear = zp_on(); uint64_t c0 = g_zp_cleared, g0 = g_zp_game;
+    uint64_t c0 = g_zp_cleared, g0 = g_zp_game;   // X6: nxnative main's port, always on
 
     // 1. Drawn into in part: a scissored clear draws a triangle in the pass the new target opens; outside the scissor it reads zero
     NVNtexture part; texture_init(&part, 0, NVN_FORMAT_RGBA8, 1, 1);
@@ -90,7 +90,7 @@ int main(void) { @autoreleasepool {
       for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { const uint8_t *p = px + (y * 8 + x) * 4; if (x < 4 && y < 4) in += !memcmp(p, green_pixel, 4); else { nout++; out += !memcmp(p, zero, 4); } }
       printf("  part: %d/16 green inside the scissor, %d/%d zero outside\n", in, out, nout);
       check(in == 16 && out == nout, "a new target drawn into in part reads zero outside what was drawn"); }
-    if (by_clear) check(g_zp_cleared > c0, "it was zeroed by its pass's clear, not by a copy");
+    check(g_zp_cleared > c0, "it was zeroed by its pass's clear, not by a copy");
 
     // 2. Cleared whole by the game: the game's colour, and no zeros were needed
     NVNtexture whole; texture_init(&whole, 1, NVN_FORMAT_RGBA8, 1, 1);
@@ -138,13 +138,13 @@ int main(void) { @autoreleasepool {
       for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { const uint8_t *q = px + (y * 8 + x) * 4; if (x < 4 && y < 4) in += !memcmp(q, green_pixel, 4); else { nout++; out += !memcmp(q, zero, 4); } }
       printf("  GPU-only: %d/16 copied, %d/%d zero outside\n", in, out, nout);
       check(in == 16 && out == nout, "a new GPU-only target written in part by a copy reads zero elsewhere"); }
-    if (zm_on()) check(g_zm_main > 0, "its zeros were cleared in the frame's command buffer");
+    check(g_zm_main > 0, "its zeros were cleared in the frame's command buffer");
     P(nvnTextureFinalize)(&src); P(nvnTextureFinalize)(&dst);
 
     P(nvnQueueFinalize)(&queues[0]);
     P(nvnTextureFinalize)(&part); P(nvnTextureFinalize)(&whole); P(nvnTextureFinalize)(&depth);
     P(nvnCommandBufferFinalize)(&command);
     P(nvnMemoryPoolFinalize)(&gpu_pool); P(nvnMemoryPoolFinalize)(&texture_pool); P(nvnMemoryPoolFinalize)(&command_pool);
-    printf("zero by clear (%s): %d checks, %d failed\n", by_clear ? "the pass's clear" : "the copy", checks, failures);
+    printf("zero by clear: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 } }

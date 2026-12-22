@@ -21,6 +21,8 @@
 #endif
 __attribute__((weak)) void dm_gfx_memtrim_critical(void) {}   // nvn_mtl.m (the host tests link no graphics)
 __attribute__((weak)) void dm_session_events_end_crash_exit(int exit_code) { (void)exit_code; }   // session_events.c provides the strong definition (standalone tests include hle_svc.c alone)
+// hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
+__attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
 
 #define SWITCH_ALIAS  DM_SWITCH_ALIAS    // a Switch's alias region: 64 GB
 #define SWITCH2_ALIAS DM_SWITCH2_ALIAS   // a Switch 2's alias region on Mac: 128 GB
@@ -164,49 +166,6 @@ static double guest_file_unbacked(const char *vec, uint8_t *st, size_t np, size_
     }
     return (double)n * pg;
 }
-// DM_GUEST_FILE_SCAN=1 (a diagnostic): every 30 s, the dirty pages by region and how many of them read all 0 (read with pread from the files, so a PROT_NONE page needs no access): a zero page
-// written by the game or the host takes a block for nothing
-static void guest_file_scan(const char *vec, size_t pg) {
-    const double M = 1048576.0; enum { R_HEAP, R_ALIAS, R_STACK, R_BSS, R_OTHER, NR }; static const char *nm[NR] = {"heap", "alias", "stack", "bss", "other"};
-    double dirty[NR] = {0}, zero[NR] = {0}; uint64_t *buf = malloc(pg); struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (!buf) return;
-    if (g_gf_n && vec) {
-        for (size_t i = 0, np = g_reserve / pg; i < np; i++) {
-            if (!(vec[i] & MINCORE_MODIFIED)) continue;
-            uint8_t *a = g_as + i * pg; size_t off = i * pg, k = off / g_gf_chunk;
-            int r = a >= g_heap && a < g_heap + g_heap_cap ? R_HEAP : a >= g_alias && a < g_alias + g_alias_cap ? R_ALIAS : a >= g_stack && a < g_stack + g_stack_cap ? R_STACK : R_OTHER;
-            dirty[r] += pg;
-            if (pread(g_gf_tab[k], buf, pg, (off_t)(off - k * g_gf_chunk)) != (ssize_t)pg) continue;
-            uint64_t any = 0; for (size_t j = 0; j < pg / 8 && !any; j++) any = buf[j];
-            if (!any) zero[r] += pg;
-        }
-    }
-    pthread_mutex_lock(&g_gf_bss_mu);
-    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
-    for (int b = 0; b < nb; b++) {
-        char bvec[4096];
-        for (size_t off = 0; off < g_gf_bss[b].size; ) {
-            size_t pages = (g_gf_bss[b].size - off) / pg;
-            if (pages > sizeof bvec) pages = sizeof bvec;
-            if (mincore(g_gf_bss[b].base + off, pages * pg, bvec)) break;
-            for (size_t i = 0; i < pages; i++) {
-                if (!(bvec[i] & MINCORE_MODIFIED)) continue;
-                size_t poff = off + i * pg, k = poff / g_gf_bss[b].chunk;
-                dirty[R_BSS] += pg;
-                if (pread(g_gf_bss[b].fds[k], buf, pg, (off_t)(poff - k * g_gf_bss[b].chunk)) != (ssize_t)pg) continue;
-                uint64_t any = 0; for (size_t j = 0; j < pg / 8 && !any; j++) any = buf[j];
-                if (!any) zero[R_BSS] += pg;
-            }
-            off += pages * pg;
-        }
-    }
-    pthread_mutex_unlock(&g_gf_bss_mu);
-    free(buf); clock_gettime(CLOCK_MONOTONIC, &t1);
-    char line[256]; int at = 0;
-    for (int r = 0; r < NR; r++) at += snprintf(line + at, sizeof line - at, "%s%s %.0f (%.0f)", r ? ", " : "", nm[r], dirty[r] / M, zero[r] / M);
-    LOG("[mem] guest file scan: dirty MB (of them all 0): %s; %.0f ms", line, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
-}
-
 static void guest_file_sweep(void);
 // The free space on the files' disk with what the system can purge on demand (caches, offloadable data): NSURLVolumeAvailableCapacityForImportantUsageKey, through CFURL, the figure an app is
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
@@ -239,7 +198,7 @@ static double guest_file_bss_dirty(double dirty, const char *vec, size_t np, siz
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
     uint8_t *gst = g_gf_n ? calloc(g_reserve / pg + 1, 1) : NULL; atomic_store(&g_gf_state, gst);   // guest_file_unbacked; without it every dirty page counts, as before
-    const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
+    int purge_told = 0;
     double imp = -1, dirty = -1, unbacked = -1, count_ms = 0; unsigned imp_at = 0; int skipped = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
@@ -290,7 +249,6 @@ static void *guest_file_thread(void *arg) {
         }
         if (sec % 10) continue;
         if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-        if (scan && vec && dirty >= 0 && sec % 30 == 0) guest_file_scan(vec, pg);
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_lock(&g_gf_bss_mu);
         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
@@ -576,8 +534,47 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
     return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
+#if !TARGET_OS_IPHONE
+// mem_39bit: a game that keeps tags at bit 39 and above of its pointers (CryEngine's lock-free lists in Crysis 1-3 Remastered keep `pointer & 0x7fffffffff`
+// beside a counter) cuts every address past 2^39. The console's 64 GB alias region cannot fit below 2^39 on macOS 27, so the block takes the largest alias
+// region of `want`, 32, 16, 8, 4, 2 GB and `floor` (bounded by [floor, want]) that fits below 2^39. XNU's non-fixed mmap with a 4 GB hint returns the lowest
+// free range at or above 4 GB, so one probe per candidate size suffices: if the lowest range ends past 2^39, no higher range can fit below it.
+// Returns MAP_FAILED when none fits: the caller then reserves as usual and logs a red line.
+static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, size_t floor, size_t *alias_out) {
+    const uint64_t top = UINT64_C(1) << 39, lo_hint = UINT64_C(4) << 30;
+    size_t sizes[] = {want, (size_t)32 << 30, (size_t)16 << 30, (size_t)8 << 30, (size_t)4 << 30, (size_t)2 << 30, floor};
+    size_t tried = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        size_t a = sizes[k];
+        if (a > want || a < floor || (tried && a >= tried)) continue;
+        tried = a;
+        if (front > SIZE_MAX - a || padding > SIZE_MAX - (front + a)) continue;
+        size_t total = front + a + padding;
+        if ((uint64_t)total > top - lo_hint) continue;
+        uint8_t *p = mmap((void *)(uintptr_t)lo_hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if ((uint64_t)(uintptr_t)p <= top - (uint64_t)total) { *alias_out = a; return p; }
+        munmap(p, total);
+    }
+    return MAP_FAILED;
+}
+#endif
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    if (g_is_arm32) {
+        g_as = g_guest32_base;
+        g_reserve = 0x100000000ULL;
+        g_stack = g_as + ARM32_STACK_START; g_stack_cap = ARM32_STACK_SIZE;
+        g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE;
+        g_heap  = g_as + ARM32_HEAP_START;  g_heap_cap  = ARM32_HEAP_SIZE;
+        if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+        if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+        if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+        LOG("guest32 AS %p +4GiB  heap +%#x (+%#x) alias +%#x (+%#x) stack +%#x (+%#x)",
+            g_as, ARM32_HEAP_START, ARM32_HEAP_SIZE, ARM32_ALIAS_START, ARM32_ALIAS_SIZE, ARM32_STACK_START, ARM32_STACK_SIZE);
+        return;
+    }
     size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
@@ -598,7 +595,26 @@ static void mem_init_once(void) {
 #else
     int expand_stack = 0, expand_alias = 0;
 #endif
-    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+    g_as = MAP_FAILED;
+    int below_39 = 0;
+#if !TARGET_OS_IPHONE
+    if (DM_GAME_MEM_39BIT) {
+        const char *as = getenv("DM_ALIAS_SIZE");
+        size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
+        g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
+        // The Mac's extra stack space can push even the smallest alias layout past bit 39.
+        // Give up that extra space before giving up the address limit. Keep explicit sizes exact.
+        const char *ss = getenv("DM_STACK_SIZE");
+        for (size_t s = base_stack; g_as == MAP_FAILED && !(ss && *ss) && s > DM_GAME_MEM_STACK; ) {
+            s = s / 2 < DM_GAME_MEM_STACK ? DM_GAME_MEM_STACK : s / 2;
+            g_as = reserve_below_2_39(stack_offset + s, padding, floor, floor, &alias);
+            if (g_as != MAP_FAILED) stack = s;
+        }
+        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross the game's address limit", floor / 1073741824.0);
+        else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
+    }
+#endif
+    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) {
@@ -643,10 +659,10 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
-    if (alias != base_alias)
+    if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
-    if (stack != base_stack)
+    if (stack != base_stack && !below_39)
         LOG("[mem] iOS stack region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_STACK_SIZE overrides)",
             base_stack / 1073741824.0, stack / 1073741824.0, g_reserve / 1073741824.0);
     if ((uint64_t)(uintptr_t)g_alias > UINT64_C(1) << 39) LOG("[mem] the heap and stacks reach past 2^39, which a Switch's addresses never do: a crash on a cut-off pointer points here (DM_ALIAS_SIZE=<profile's mem_alias> keeps them lower)");
@@ -676,13 +692,17 @@ static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (pa
 // SetHeapSize charged the rewritten modules' size instead (their patch areas and key pages included), which GetInfo never reported: a game whose modules were larger than mem_used was
 // refused the heap the host had just offered (ResultLimitReached; MIO: Memories in Orbit, 68 MB of modules against the default 64 MB, aborted in nninitStartup, GitHub issue #941).
 // mem_used only sets what the game sees (its heap size, as on hardware); the host's own module copies (patch areas, key pages) are not the Switch's to count
-// Whether MapPhysicalMemory and GetInfo(UsedMemorySize) enforce the application pool limit:
-// explicit mem_map_limit on/off (1/0) wins; unset (-1) enforces Horizon's limit for Switch 2 (spec: Ounce),
-// while keeping Switch 1 off by default for legacy profiles with an artificially reduced app_pool (Ace Attorney Investigations Collection).
-static int mem_map_limit_on(void) {
-    int cfg = DM_GAME_MEM_MAP_LIMIT;
-    return cfg < 0 ? dm_sdk_ounce() : cfg != 0;
-}
+// Whether MapPhysicalMemory and GetInfo(UsedMemorySize) enforce the application pool limit (Horizon's limit, always on; DM_SVC_NO_MAP_LIMIT disables it for unit tests).
+// HookLink: a profile's mem_map_limit off turns it off (DM_GAME_MEM_MAP_LIMIT 0; -1 unset, 1 on): Ocarina of Time on an iPhone, whose Master Sword cutscene maps more than the pool
+// leaves beside its heap; the memory cutoff below (mem_cutoff_hit) stands in for it there
+#ifndef DM_GAME_MEM_MAP_LIMIT
+#define DM_GAME_MEM_MAP_LIMIT -1
+#endif
+#ifdef DM_SVC_NO_MAP_LIMIT
+static int mem_map_limit_on(void) { return 0; }
+#else
+static int mem_map_limit_on(void) { return DM_GAME_MEM_MAP_LIMIT != 0; }
+#endif
 static uint64_t used_beside_heap(void) { return (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + (mem_map_limit_on() ? (uint64_t)atomic_load(&g_alias_mapped) : 0); }
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
@@ -707,7 +727,6 @@ static uint8_t g_seen[256];
 #define MAX_MAP 4096
 static struct { uint64_t base, size, src; uint32_t state; } g_map[MAX_MAP];
 enum { SHARED_MEMORY_STATE = 6, PROCESS_MEMORY_STATE = 0xF };   // ProcessMemory: an exlaunch plugin's view of module code (MapProcessMemory, hle_exl.c), which does not lock its source
-static unsigned g_shared_maps;   // under g_map_lock
 static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1352,10 +1371,133 @@ static void snowdrop_pages(uint64_t *r, int param) {
     (void)param;
     r[5] = atomic_load(&g_snowdrop_large_pages);
 }
+// ---- Monolith's 60 GB allocator ----
+// Monolith's Switch 2 games (Xenoblade Chronicles 2, 3, X) pass 60 GB (0xf00000000) in x0 to their allocator initializer, which reserves that region via nn::os::AllocateAddressRegion,
+// probes physical memory in 1 MB steps up to that size, stores it as the container's capacity, and bumps a 4 GB + 128 KB first arena inside it. Mac (128 GB Switch 2 alias) keeps the
+// untouched 60 GB per container (XC2 SW2 calls it twice, reserving 120 GB). On entitled iOS (16 GB probed alias for single-container games, 34 GB alias for XC2 SW2's two containers),
+// OBS_MONOLITH_REGION replaces mov x0,#0xf00000000 without replaying it and sizes each container from alias_room() divided across the remaining call sites, keeping the 4 GB first arena
+// untouched and leaving STDALLOC_LATER (256 MB) for the separate 64 MB region.
+#define MONOLITH_REGION_ORIG UINT64_C(0xf00000000)   // 60 GB
+#define MONOLITH_FIRST_ARENA UINT64_C(0x100020000)   // 4 GB + 128 KB
+static _Atomic int g_monolith_calls;
+static _Atomic uint64_t g_monolith_reserved;
+static void monolith_region(uint64_t *r, int param) {
+    int total = param > 0 ? param : 1;
+    int idx = atomic_fetch_add(&g_monolith_calls, 1);
+    int remaining = total > idx ? total - idx : 1;
+    uint64_t room = alias_room();
+    // Fallback if SDK region gates did not record earlier containers in g_rgn (e.g. unit tests or unrecognized SDK).
+    if (idx > 0) {
+        pthread_mutex_lock(&g_rgn_lock);
+        int nrgn = g_nrgn;
+        pthread_mutex_unlock(&g_rgn_lock);
+        if (nrgn == 0) {
+            uint64_t prev = atomic_load(&g_monolith_reserved);
+            room = room > prev ? (room - prev) & ~0x1ffffffull : 0;
+        }
+    }
+    if (room >= MONOLITH_REGION_ORIG * (uint64_t)remaining) {
+        r[0] = MONOLITH_REGION_ORIG;
+        atomic_fetch_add(&g_monolith_reserved, MONOLITH_REGION_ORIG);
+        LOG("[mem] Monolith allocator region: keeping native 60.00 GB (container %d/%d, %.2f GB alias room)",
+            idx + 1, total, room / 1073741824.0);
+        return;
+    }
+    uint64_t cap = (room / (uint64_t)remaining) & ~0x1ffffffull;
+    if (cap > MONOLITH_REGION_ORIG) cap = MONOLITH_REGION_ORIG;
+    if (cap <= MONOLITH_FIRST_ARENA + (256ULL << 20))
+        LOG("[RED] [mem] Monolith allocator region: %.2f GB alias room (%d container%s -> %.2f GB each) leaves too little room beyond the 4.00 GB first arena (requires increased-memory-limit on iOS or a larger DM_ALIAS_SIZE)",
+            room / 1073741824.0, total, total == 1 ? "" : "s", cap / 1073741824.0);
+    else if (mem_map_limit_on() && cap <= DM_GAME_APP_POOL)
+        LOG("[RED] [mem] Monolith allocator region: %.2f GB does not exceed the %.2f GB application pool (the startup physical-memory probe needs more alias room)",
+            cap / 1073741824.0, DM_GAME_APP_POOL / 1073741824.0);
+    if (!cap) {
+        r[0] = MONOLITH_REGION_ORIG;
+        return;
+    }
+    r[0] = cap;
+    atomic_fetch_add(&g_monolith_reserved, cap);
+    LOG("[mem] Monolith allocator region: 60.00 GB asked -> %.2f GB of address space (container %d/%d, %.2f GB alias room)",
+        cap / 1073741824.0, idx + 1, total, room / 1073741824.0);
+}
+// ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget cap (16 GB) ----
+// Switch 2 RE Engine titles (Resident Evil Village, Resident Evil Requiem, PRAGMATA, Resident Evil 7, Devil May Cry 5, Monster Hunter Stories 3)
+// reserve a 32 GB virtual-allocator region and a ~6.3-6.9 GB GPU pool computed by two QueryMemoryInfo functions clamping min(avail, 16 GB) to 4 MB
+// (startup precomputed QMI fn 1 runs before the VA reservation; on-demand QMI fn 2 runs after). OBS_RE_ENGINE_REGION replaces all three mov loads
+// without replaying them (param = reg | (is_gpu_cap << 5)) and decides both limits once from the initial alias_room():
+//   - Mac / large alias (room >= 32 GB + app_pool, unless DM_KEEP_ALIAS_CUTS=1): untouched 32 GB VA and 16 GB GPU cap.
+//   - Compact / unentitled iOS (4.375 GB alias or DM_KEEP_ALIAS_CUTS=1): 1.25 GB VA and 2.75 GB GPU cap (+4.14 GB reach).
+//   - Entitled iOS / intermediate alias (e.g. 16 GB probed alias, room ~15.69 GB): split alias_room() (~7/15 to GPU cap aligned to 4 MB, clamped
+//     to [2.75 GB, app_pool] and restored to 16 GB once it reaches app_pool; remainder to VA aligned to 32 MB, clamped to [1.25 GB, 32 GB]).
+//     Inside 16 GB entitled iOS with 9 GB app_pool this gives 8.34 GB VA and a 7.32 GB GPU cap (above every title's native 6.27-6.92 GB).
+#define RE_ENGINE_VA_ORIG      UINT64_C(0x800000000)   // 32 GB
+#define RE_ENGINE_GPU_ORIG     UINT64_C(0x400000000)   // 16 GB
+#define RE_ENGINE_VA_COMPACT   UINT64_C(0x50000000)    // 1.25 GB
+#define RE_ENGINE_GPU_COMPACT  UINT64_C(0xb0000000)    // 2.75 GB
+#define RE_ENGINE_COMPACT_ROOM UINT64_C(0x108000000)   // 4.125 GB (covers 4.375 GB alias room = 4.0625 GB)
+static _Atomic uint64_t g_re_va_size;
+static _Atomic uint64_t g_re_gpu_cap;
+static void re_engine_region(uint64_t *r, int param) {
+    unsigned reg = (unsigned)param & 31u;
+    int is_gpu = ((unsigned)param >> 5) & 1;
+    if (reg > 28 || reg == 18) die("OBS_RE_ENGINE_REGION bad register x%u", reg);
+    uint64_t va = atomic_load_explicit(&g_re_va_size, memory_order_acquire);
+    uint64_t gpu = atomic_load_explicit(&g_re_gpu_cap, memory_order_acquire);
+    if (!va) {
+        const char *keep = getenv("DM_KEEP_ALIAS_CUTS");
+        int force_compact = keep && *keep && strcmp(keep, "0") != 0;
+        uint64_t room = alias_room();
+        uint64_t pool_bound = (uint64_t)DM_GAME_APP_POOL;
+        if (!pool_bound || pool_bound > RE_ENGINE_GPU_ORIG) pool_bound = RE_ENGINE_GPU_ORIG;
+        if (!force_compact && room >= RE_ENGINE_VA_ORIG + pool_bound) {
+            va = RE_ENGINE_VA_ORIG;
+            gpu = RE_ENGINE_GPU_ORIG;
+        } else if (force_compact || room <= RE_ENGINE_COMPACT_ROOM) {
+            va = RE_ENGINE_VA_COMPACT;
+            gpu = RE_ENGINE_GPU_COMPACT;
+        } else {
+            uint64_t gpu_share = ((room * 7) / 15) & ~UINT64_C(0x3fffff);
+            if (gpu_share < RE_ENGINE_GPU_COMPACT) gpu_share = RE_ENGINE_GPU_COMPACT;
+            if (gpu_share >= pool_bound) {
+                gpu = RE_ENGINE_GPU_ORIG;
+                gpu_share = pool_bound;
+            } else {
+                gpu = gpu_share;
+            }
+            va = room > gpu_share ? ((room - gpu_share) & ~UINT64_C(0x1ffffff)) : RE_ENGINE_VA_COMPACT;
+            if (va < RE_ENGINE_VA_COMPACT) va = RE_ENGINE_VA_COMPACT;
+            if (va > RE_ENGINE_VA_ORIG) va = RE_ENGINE_VA_ORIG;
+        }
+        uint64_t expect = 0;
+        // Publish gpu before va with release ordering so concurrent readers seeing va != 0 always read the decided gpu.
+        pthread_mutex_lock(&g_rgn_lock);
+        if (!atomic_load_explicit(&g_re_va_size, memory_order_relaxed)) {
+            atomic_store_explicit(&g_re_gpu_cap, gpu, memory_order_relaxed);
+            atomic_store_explicit(&g_re_va_size, va, memory_order_release);
+            expect = 1;
+        } else {
+            va = atomic_load_explicit(&g_re_va_size, memory_order_acquire);
+            gpu = atomic_load_explicit(&g_re_gpu_cap, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&g_rgn_lock);
+        if (expect) {
+            if (va == RE_ENGINE_VA_ORIG && gpu == RE_ENGINE_GPU_ORIG)
+                LOG("[mem] RE Engine Switch 2 allocator: keeping native 32.00 GB VA and 16.00 GB GPU cap (%.2f GB alias room)",
+                    room / 1073741824.0);
+            else
+                LOG("[mem] RE Engine Switch 2 allocator: %.2f GB VA and %.2f GB GPU cap (%.2f GB alias room%s)",
+                    va / 1073741824.0, gpu / 1073741824.0, room / 1073741824.0,
+                    force_compact ? ", DM_KEEP_ALIAS_CUTS" : "");
+        }
+    }
+    r[reg] = is_gpu ? gpu : va;
+}
 __attribute__((constructor)) static void regions_attach(void) {
     gate_obs_set(OBS_REGION_ASK, region_ask); gate_obs_set(OBS_REGION_GOT, region_got); gate_obs_set(OBS_REGION_FREE, region_free);
     gate_obs_set(OBS_STDALLOC_INIT, stdalloc_init); gate_obs_set(OBS_UE_REGION, ue_region);
     gate_obs_set(OBS_SNOWDROP_POOLS, snowdrop_pools); gate_obs_set(OBS_SNOWDROP_PAGES, snowdrop_pages);
+    gate_obs_set(OBS_MONOLITH_REGION, monolith_region);
+    gate_obs_set(OBS_RE_ENGINE_REGION, re_engine_region);
 }
 // Pages set in a bitmap's bits [lo, hi), a word at a time: a 62 GB region is 16 million pages, counted under g_map_lock, which every MapPhysicalMemory takes
 static uint64_t bits_set(_Atomic uint64_t *b, uint64_t lo, uint64_t hi) {
@@ -1628,42 +1770,33 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         regs[0] = 0; regs[1] = 0; return 0;
     }
-    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data, in free alias pages
+    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data in free ASLR pages
         const hle_readonly_shmem *memory = hle_get_readonly_shmem((uint32_t)regs[0]);
         uintptr_t addr = regs[1]; size_t size = regs[2], pg = (size_t)getpagesize();
+        if (g_flag.svc) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
         if (!memory) { regs[0] = 0xe401u; return 0; }
         if (addr & (pg - 1)) { regs[0] = 0xcc01u; return 0; }
         if (size != memory->size || !size || (size & (pg - 1))) { regs[0] = 0xca01u; return 0; }
         if (num == 0x13 && regs[3] != 1) { regs[0] = 0xd801u; return 0; }
-        if (!memory_contains((uintptr_t)g_alias, g_alias_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
+        // Horizon's Shared state uses the ASLR region and excludes the heap and physical-memory alias regions.
+        // Free pages in the stack region are also eligible. Occupied stacks are already in g_map.
+        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, addr, size) &&
+            !memory_contains((uintptr_t)g_stack, g_stack_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
         pthread_mutex_lock(&g_map_lock);
         int k = map_find(addr, size);
         uint32_t result = 0xd401u;
-        if (num == 0x13 && !k && g_nmap < MAX_MAP && alias_unmapped(addr - (uintptr_t)g_alias, size) == (int64_t)(size / 4096)) {
+        if (num == 0x13 && !k && g_nmap < MAX_MAP) {
             void *dst = (void *)addr;
             if (mprotect(dst, size, PROT_READ | PROT_WRITE)) die("MapSharedMemory writable mapping: errno=%d", errno);
             dm_guest_write_prepare(dst, size);
             memcpy(dst, memory->bytes, size);
             if (mprotect(dst, size, PROT_READ)) die("MapSharedMemory read-only protection: errno=%d", errno);
-            if (g_gf_n) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) {
-                    uint64_t bit = UINT64_C(1) << (i & 63);
-                    g_alias_rel[i >> 6] &= ~bit;
-                    g_alias_aged[i >> 6] &= ~bit;
-                }
-            }
             map_add(addr, size, (uintptr_t)memory, SHARED_MEMORY_STATE);
-            ++g_shared_maps;
             result = 0;
         } else if (num == 0x14 && k && g_map[k-1].state == SHARED_MEMORY_STATE && g_map[k-1].base == addr &&
                    g_map[k-1].size == size && g_map[k-1].src == (uintptr_t)memory) {
-            if (!guest_release(addr, addr + size, 1)) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) g_alias_exposed[i >> 6] |= UINT64_C(1) << (i & 63);
-            }
+            (void)guest_release(addr, addr + size, 0);
             map_del(k - 1);
-            --g_shared_maps;
             result = 0;
         }
         pthread_mutex_unlock(&g_map_lock);
@@ -1676,18 +1809,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
         }
         pthread_mutex_lock(&g_map_lock);
-        if (g_shared_maps && map_find(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xd401u; return 0; }
         // The SDK extends committed windows across borrowed stack sources
         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
         // only decommit can invalidate backing required for eventual copyback.
         if (num == 0x2D && (map_source_busy(a, size) || device_shared(a, size, "UnmapPhysicalMemory"))) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
         uint64_t off = a - (uintptr_t)g_alias;
         int64_t need = alias_unmapped(off, size) * 4096;
-        // Profile mem_map_limit (default on for Switch 2, off for Switch 1): a map that would take the process past the application pool fails with ResultLimitReached, as on Horizon (the pool less the used memory GetInfo reports).
+        // MapPhysicalMemory enforces the application pool: a map that would take the process past the pool fails with ResultLimitReached, as on Horizon.
         // Pokémon Legends: Z-A's nninitStartup allocates and frees everything allocatable (pool − 64 MB, mapped at the top of its StandardAllocator region: 12 GB, 4 GB after the cut in its patches.py); the SDK keeps the freed pages mapped
         // and maps new ones for later allocations, until a map fails: then it unmaps the cached block and retries (measured on the Mac: the refused 4 MB map at +0x43e2c000 was followed by
         // UnmapPhysicalMemory of the 3.15 GB block and the same map again). Without the limit the mapped total went past the pool in the first minute and the freed block stayed mapped.
-        // Off by default on Switch 1: Ace Attorney Investigations Collection maps a little more than the 1 GB pool its profile reports
         if (mem_map_limit_on() && num == 0x2C) {
             int64_t room = (int64_t)APP_POOL - (int64_t)(g_heap_cur + used_beside_heap());   // used_beside_heap holds the mapped pages with mem_map_limit
             if (need && need > room) {
@@ -1753,6 +1884,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (!h) { regs[0] = 0xce01u; return 0; }
         regs[0] = 0; regs[1] = h; return 0;
     }
+    case 0x07: {  // ExitProcess(): no arguments; the SDK's exit/_exit path ends with this call
+        // Returning success let nro6's Sys_Error → Plat_ExitProcess → _exit fall through into nn::diag::Abort and crash the host; a guest exit ends the process cleanly
+        LOG("svcExitProcess: the guest ended the process");
+        dm_host_shutdown("svcExitProcess");
+        for (;;) pause();   // dm_host_shutdown does not return
+    }
     case 0x26: {  // Break(reason, ptr, size): SDK fatal abort
         uint32_t res = (regs[1] && regs[2] >= 4) ? *(uint32_t *)regs[1] : 0;
         module_t *mm = module_of((void *)regs[30]);
@@ -1797,7 +1934,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            if (g_is_arm32) { static uint32_t exc32; if (!exc32) exc32 = arm32_alloc_aux(0x1000, 0x1000); v = (uint64_t)(uintptr_t)arm32_ptr(exc32); }
+            else { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; }
+            break;
+        }
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;
@@ -1826,7 +1967,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; regs[1] = v; return 0;
     }
     default:
-        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
+        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("[RED] SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;
     }
 }

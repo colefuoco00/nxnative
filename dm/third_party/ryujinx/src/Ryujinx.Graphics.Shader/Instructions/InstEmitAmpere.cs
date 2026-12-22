@@ -67,15 +67,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
             X(AmpereOpcodes.Call, InstName.Cal, InstEmit.ACall, B, writesRd: false);
             // ERRBAR 0x9ab, which follows a MEMBAR, only orders error reporting. YIELD 0x946 (CuAssembler's sm_86 records: 0x...7946 is "YIELD ;") only lets the scheduler
             // run another of the warp's paths: Resident Evil 4's 21 compute shaders with it have it after MEMBAR; ERRBAR, before a branch.
-            foreach (int op in new[] { 0x918, 0x91a, 0x945, 0x941, 0x942, 0x946, 0x948, 0x9ab })
+            foreach (int op in new[] { 0x348, 0x918, 0x91a, 0x945, 0x941, 0x942, 0x946, 0x948, 0x9ab })
             {
                 X(op, InstName.Nop, InstEmit.ANop, InstProps.None, writesRd: false);
             }
 
             // 0xf55 and 0xf56 move convergence barrier B15 to and from R26 around warp shuffles (BMOV): Hyrule Warriors: Age of Imprisonment's pixel shaders
-            // 02e49c189b769074 and 49241cf469c76830 save it before each block of SHFL and restore it after, 16 times each. With the barriers themselves no-ops,
-            // they are too: no other instruction reads R26 after them, and the general register next to the barrier field (R15) is read live by an FMUL.
-            foreach (int op in new[] { 0xf55, 0xf56 })
+            // 02e49c189b769074 and 49241cf469c76830 save it before each block of SHFL and restore it after, 16 times each. 0x355 and 0x356 are the general-register
+            // BMOV.32[.CLEAR] Rd, B# / BMOV.32 B#, Rb forms (The Elder Scrolls IV: Oblivion Remastered's 16 cs_global compute shaders, e.g. bc0ba9935ea9a856,
+            // saving and restoring B0 around nested BSSY/BSYNC/BREAK). With the barriers themselves no-ops, they are too: in all observed shaders the saved register
+            // is read only by the matching restore.
+            foreach (int op in new[] { 0x355, 0x356, 0xf55, 0xf56 })
             {
                 X(op, InstName.Nop, InstEmit.ANop, InstProps.None, writesRd: false);
             }
@@ -85,6 +87,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             InstEmit.RegisterAmpereTensor(X);
             InstEmit.RegisterAmpereHalfCompare(Alu);
             InstEmit.RegisterAmpereGeometry(Alu, X);
+            InstEmit.RegisterAmpereTtu(X);
         }
 
         private static void X(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true)
@@ -340,9 +343,25 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return (2, 0x568 + (offset - sepSamplers));
             }
 
-            if (offset >= ib && offset < size)
+            int asBase = layout.Length > 14 ? ib + 8 * layout[14] : size;
+
+            if (offset >= ib && offset < asBase)
             {
                 return (2, 0x120 + (offset - ib));
+            }
+
+            if (offset >= asBase && offset < size)
+            {
+                int asOff = offset - asBase;
+
+                if (asOff >= 32 * 8)
+                {
+                    throw AFail(context, $"compute acceleration structure slot {asOff >> 3}, past the host's 32");
+                }
+
+                context.ResourceManager.EnsureAccelerationStructureBinding(asOff >> 3);
+
+                return (0, 0x900 + asOff);
             }
 
             return (bank, offset);
@@ -532,8 +551,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return result;
         }
 
-        // BRX Ra, imm: to the next instruction + Ra + imm; the decoder found the targets in the c1 jump table. Each target but the last is taken where the
-        // address matches; the last one unconditionally (Ra holds one of the table's values).
+        // BRX Ra, imm: to the next instruction + Ra + imm; the decoder found the targets in the c1 jump table. Ra holds one of the table's values, so the
+        // last target is taken unconditionally. As Maxwell's Brx: when every target but the last comes after the BRX block and has it as its only
+        // predecessor, the targets are chained (each checks the address on entry and goes on to the next), which structures as nested if/else; otherwise
+        // the branches are emitted in descending order. Ascending sequential branches made a goto flag per target, carried around a loop that holds the BRX.
         public static void ABrx(EmitterContext context)
         {
             InstOp currOp = context.CurrOp;
@@ -547,13 +568,32 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             long next = (long)currOp.Address + Decoder.AmpereInstSize + op.BranchOffset;
             Operand address = context.IAdd(Register(op.Ra, op.Opcode == AmpereOpcodes.Brxu ? RegisterType.Uniform : RegisterType.Gpr), Const((int)next));
-            Block[] targets = context.CurrBlock.Successors.Skip(startIndex).OrderBy(b => b.Address).ToArray();
+            Block[] targets = context.CurrBlock.Successors.Skip(startIndex).OrderBy(b => b.Address).DistinctBy(b => b.Address).ToArray();
+            Block fallThrough = startIndex != 0 ? context.CurrBlock.Successors[0] : null;
+            bool chain = true;
 
-            for (int i = 0; i < targets.Length; i++)
+            // A target the BRX's own predicate can fall through to would check an address the skipped BRX never computed
+            for (int i = 0; i < targets.Length - 1 && chain; i++)
+            {
+                chain = targets[i].Predecessors.Count == 1 && targets[i].Address > context.CurrBlock.Address && targets[i] != fallThrough;
+            }
+
+            if (chain)
+            {
+                for (int i = 0; i < targets.Length - 1; i++)
+                {
+                    context.SetBrxTarget(targets[i].Address, address, (int)targets[i].Address, targets[i + 1].Address);
+                }
+
+                context.Branch(context.GetLabel(targets[0].Address));
+                return;
+            }
+
+            for (int i = targets.Length - 1; i >= 0; i--)
             {
                 Operand label = context.GetLabel(targets[i].Address);
 
-                if (i == targets.Length - 1)
+                if (i == 0)
                 {
                     context.Branch(label);
                 }

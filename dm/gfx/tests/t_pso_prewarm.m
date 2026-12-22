@@ -1,7 +1,7 @@
 // The prebuild tool's prewarm lists (DM_PSO_PREBUILD=tool, mtl_pso_prebuild_tool, pre_warm_lists) and the files its bundle form (DM_PSO_PREBUILD_OUT) makes for the app (<GPU>-prewarm-<NN>.mtl4a,
 // pso_bundle_open_prewarm, and prewarm-<NN>.mtl4-json, each period as a pipelines script), on synthetic shaders with a vertex layout. Checks: a pso_key written as a prewarm row (pso_skey) decodes to the same Metal descriptor the draw's own key gives (vertex attribute format, offset, stream and stride),
 // so the base the tool captures is the base a run asks for; the tool writes one file per flush period (g_arch_period_max lowered to 2: 5 bases, 3 files) and a stamp with the depth
-// mode, its device form writes the lists' bases into the device's archive with no scripts, and DM_PSO_PREBUILD_WARM=0 leaves the lists out; and the host opens those files with the bundle and searches them first among the files of bases with a vertex layout, before the device's own archive, skips a file that is
+// mode, its device form writes the lists' bases into the device's archive with no scripts, and DM_PSO_MANIFEST=off leaves the lists out; and the host opens those files with the bundle and searches them first among the files of bases with a vertex layout, before the device's own archive, skips a file that is
 // no archive, takes the keys of a file's index (<file>.keys, which the tool puts beside it) into the archive's index and a file without one into the files of bases with a vertex
 // layout, finds the tool's bases without compiling, finds the device's own bases after them, and compiles what neither holds.
 // The tool and the open run in processes of their own (the archive opens once per process): this binary runs itself with --tool and --open.
@@ -90,7 +90,7 @@ static int open_run(NSString *root) {
     int in_bundle[40], in_device[40]; memset(in_bundle, 0, sizeof in_bundle); memset(in_device, 0, sizeof in_device);
     unsigned offs[] = {0, 4, 8, 16, 20, 24, 28}; int named_n = 0;
     for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; o++) {
-        pso_key k = key_at(vs, fs, offs[o]); MTL4RenderPipelineDescriptor *b = pso_desc4(desc_of(&k, vs, fs), 1, !k.border);
+        pso_key k = key_at(vs, fs, offs[o]); MTLRenderPipelineDescriptor *d = desc_of(&k, vs, fs); MTL4RenderPipelineDescriptor *b = pso_desc4(d, !pso_whole_direct(d), !k.border);
         for (id<MTL4Archive> a in g_prewarm_open) if ([a newRenderPipelineStateWithDescriptor:b error:nil]) in_bundle[offs[o]]++;
         for (NSUInteger i = g_arch4.count - 1; i < g_arch4.count; i++) if ([g_arch4[i] newRenderPipelineStateWithDescriptor:b error:nil]) in_device[offs[o]]++;
         uint64_t key = arch_key(b); id<MTL4Archive> named = key ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &key) : nil;
@@ -133,7 +133,7 @@ static int open_mesh_run(void) {
 
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(240);
-    unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE"); setenv("DM_NVN_PREDICT", "0", 1);
+    unsetenv("DM_NVN_HILITE"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE"); setenv("DM_NVN_PREDICT", "0", 1);
     if (argc >= 3 && !strcmp(argv[1], "--tool")) {   // DM_PSO_PREBUILD=tool, the flush period as small as a test can make it
         if (getenv("T_PERIOD")) g_arch_period_max = atoi(getenv("T_PERIOD"));
         // T_HARVEST_HOLD=<ms>: the harvest queue (arch_harvest) busy that long, as a slow capture of a compute pipeline the MTLDevice built makes it
@@ -173,6 +173,55 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("round trip: a Metal 4 descriptor", 1, ma && mb);
         EXPECT("round trip: the colour state left open", MTLPixelFormatUnspecialized, mb.colorAttachments[0].pixelFormat);
     }
+    // sb_checked: eligible c[0] storage shaders default to sb_checked = 0 (fast path, FN_OFF_SB set, matching existing manifests directly).
+    // Once sb_live latches, live draws key sb_checked = 1 (omitting FN_OFF_SB), and a manifest row recorded with sb_checked = 1 stays sb_checked = 1 on prewarm.
+    // Ineligible shaders (rf.sblen && !rf.sblen_fits, e.g. SBUFU / SBUFQ) keep sb_checked = 0 and sb_note never flips them.
+    {
+        vs->rf.sblen = 1; vs->rf.sblen_fits = 1;
+        pso_key live = key_at(vs, fs, 8);
+        EXPECT("sb_checked: eligible pair keys fast path (0)", 0, live.sb_checked);
+        EXPECT("sb_checked: fast path sets FN_OFF_SB", FN_OFF_SB, pso_off(&live, fs, 0) & FN_OFF_SB);
+        vs->sb_live = 1;
+        pso_key checked = key_at(vs, fs, 8);
+        EXPECT("sb_checked: after sb_live draw keys checked (1)", 1, checked.sb_checked);
+        EXPECT("sb_checked: checked omits FN_OFF_SB", 0, pso_off(&checked, fs, 0) & FN_OFF_SB);
+        NSString *list = [root stringByAppendingPathComponent:@"sb.tsv"]; put(list, row_of(&checked));
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[list], &lines);
+        EXPECT("sb_checked: one task", 1, tasks.count == 1 && tasks[0]->rs.count == 1);
+        if (tasks.count == 1) {
+            pso_skey sk; [tasks[0]->rs[0] getBytes:&sk length:sizeof sk];
+            EXPECT("sb_checked: manifest row preserves sb_checked = 1", 1, sk.k.sb_checked);
+            pso_key warm = sk.k; warm.vs = (__bridge void *)vs; warm.fs = (__bridge void *)fs;
+            EXPECT("sb_checked: prewarm key matches checked live key", 0, memcmp(&warm, &checked, sizeof warm));
+            EXPECT("sb_checked: prewarm omits FN_OFF_SB for checked row", 0, pso_off(&warm, fs, 0) & FN_OFF_SB);
+        }
+        vs->sb_live = 0;
+        // sb_note: eligible fitting binding keeps sb_live = 0; size == 0 or unaligned or room < size latches sb_live = 1.
+        // sb_note_addr (SBUFU / SBUFQ): aligned ordinary whole pool stays fast; sparse/virtual (whole_ord == 0), unaligned, or dummy (!hit) latches sb_live = 1.
+        nvn_rbind rb = {.kind = NVN_RB_SBUFP, .reg = 0, .sbx = 1};
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
+        p_bind_buf fit = {.addr = 0x1000, .size = 64}, unaligned = {.addr = 0x1002, .size = 64};
+        g_sb_flip = 0; sb_note(vs, &rb, &fit, 64);
+        EXPECT("sb_note: fitting aligned SBUFP stays fast", 0, vs->sb_live | g_sb_flip);
+        sb_note(vs, &rb, &unaligned, 64);
+        EXPECT("sb_note: unaligned SBUFP latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1000, 1, 1);
+        EXPECT("sb_note_addr: aligned ordinary whole pool SBUFQ stays fast", 0, vs->sb_live | g_sb_flip);
+        sb_note_addr(vs, &rbq, 0x1000, 1, 0);
+        EXPECT("sb_note_addr: virtual/sparse or chunked SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1002, 1, 1);
+        EXPECT("sb_note_addr: unaligned SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; g_sb_flip = 0;
+        sb_note_addr(vs, &rbq, 0x1000, 0, 1);
+        EXPECT("sb_note_addr: dummy SBUFQ latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; vs->rf.sblen_fits = 0; g_sb_flip = 0;
+        sb_note(vs, &rb, NULL, 0);
+        sb_note_addr(vs, &rbq, 0, 0, 0);
+        EXPECT("sb_note: ineligible shader never flips", 0, vs->sb_live | g_sb_flip);
+        vs->rf.sblen = 0;
+    }
     // the tool: 5 bases with a period of 2 captures
     NSString *bundle = [root stringByAppendingPathComponent:@"bundle"], *work1 = [root stringByAppendingPathComponent:@"work1"];
     NSString *rows = @"";
@@ -189,7 +238,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("tool: file name", 1, [files[i] isEqualToString:want]);
         EXPECT("tool: file is an archive", 1, arch_file_ok([bundle stringByAppendingPathComponent:files[i]]));
     }
-    EXPECT("tool: log names the bases", 1, [log1 containsString:@"5 render pipelines (bases 5 compiled, 0 from the archives)"]);
+    EXPECT("tool: log names the bases", 1, [log1 containsString:@"5 render pipelines (bases 5 compiled, 0 already archived)"]);
     NSString *stamp = slurp([bundle stringByAppendingPathComponent:@"prewarm.tsv"]);
     EXPECT("tool: stamp, depth near=-w", 1, [stamp containsString:@"depth\tnear=-w\n"] && [stamp containsString:@"files\t3\n"] && [stamp containsString:@"lines\t5\n"]);
     for (NSUInteger i = 0; i < files.count; i++) {   // each period is also a pipelines script, for metal-tt and the other GPUs
@@ -201,7 +250,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     // the tool again on the same work folder: the bases are in its files, nothing is compiled, the output is the same
     EXPECT("tool again: exit 0", 0, run_self(@[@"--tool", root], tool, [root stringByAppendingPathComponent:@"tool1b.log"]));
     NSString *log1b = slurp([root stringByAppendingPathComponent:@"tool1b.log"]);
-    EXPECT("tool again: none compiled", 1, [log1b containsString:@"(bases 0 compiled, 5 from the archives)"]);
+    EXPECT("tool again: none compiled", 1, [log1b containsString:@"(bases 0 compiled, 5 already archived)"]);
     EXPECT("tool again: same files", 3, mtl4a(bundle).count);
     // the device's own base (offset 4), made by the tool for the zero depth mode into another folder and used as a device archive file
     NSString *devout = [root stringByAppendingPathComponent:@"devout"], *dev = [root stringByAppendingPathComponent:@"dev"], *list2 = [root stringByAppendingPathComponent:@"two.tsv"];
@@ -224,12 +273,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     // the device form (the NSP script's --platform mac, regress.py): the lists' bases go into the device's archive, with no pipelines script and no files for an app
     NSString *devarch = [root stringByAppendingPathComponent:@"devarch"];
     EXPECT("device form: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"tool", @"DM_PSO_ARCHIVE": devarch, @"DM_PSO_PREBUILD_OUT": @"", @"DM_PSO_MANIFEST": @"", @"DM_PSO_BUNDLE": @"off"}, [root stringByAppendingPathComponent:@"tool4.log"]));
-    EXPECT("device form: the 5 bases compiled into the device's archive", 1, [slurp([root stringByAppendingPathComponent:@"tool4.log"]) containsString:@"(bases 5 compiled, 0 from the archives)"] && mtl4a(devarch).count > 0);
+    EXPECT("device form: the 5 bases compiled into the device's archive", 1, [slurp([root stringByAppendingPathComponent:@"tool4.log"]) containsString:@"(bases 5 compiled, 0 already archived)"] && mtl4a(devarch).count > 0);
     EXPECT("device form: no pipelines script", 0, [[NSFileManager.defaultManager contentsOfDirectoryAtPath:devarch error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4-json'"]].count);
-    // DM_PSO_PREBUILD_WARM=0: the lists are left to the first start
+    // DM_PSO_MANIFEST=off: the lists are left to the first start
     NSString *nowarm = [root stringByAppendingPathComponent:@"nowarm"];
-    EXPECT("warm 0: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"tool", @"DM_PSO_PREBUILD_WARM": @"0", @"DM_PSO_ARCHIVE": nowarm, @"DM_PSO_PREBUILD_OUT": @"", @"DM_PSO_MANIFEST": @"", @"DM_PSO_BUNDLE": @"off"}, [root stringByAppendingPathComponent:@"tool5.log"]));
-    EXPECT("warm 0: nothing built", 1, ![slurp([root stringByAppendingPathComponent:@"tool5.log"]) containsString:@"prewarm lines"] && mtl4a(nowarm).count == 0);
+    EXPECT("manifest off: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"tool", @"DM_PSO_ARCHIVE": nowarm, @"DM_PSO_PREBUILD_OUT": @"", @"DM_PSO_MANIFEST": @"off", @"DM_PSO_BUNDLE": @"off"}, [root stringByAppendingPathComponent:@"tool5.log"]));
+    EXPECT("manifest off: nothing built", 1, ![slurp([root stringByAppendingPathComponent:@"tool5.log"]) containsString:@"prewarm lines"] && mtl4a(nowarm).count == 0);
     // a compute row: the MTLDevice builds it, the harvest queue captures it in the background; the bundle waits for that capture (a slow one was left out, and written
     // at exit, where Metal's pipelines-script serializer met a finalized C library and the tool crashed)
     NSString *out6 = [root stringByAppendingPathComponent:@"out6"], *list6 = [root stringByAppendingPathComponent:@"six.tsv"], *log6p = [root stringByAppendingPathComponent:@"tool6.log"];

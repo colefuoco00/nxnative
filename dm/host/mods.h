@@ -1,6 +1,6 @@
 // Mods: replacement game files the player installs (Documents/mods/<name>/romfs/..., the usual Switch "LayeredFS" layout), served over the RomFS with the app's own
 // overlay (DM_ROMFS_OVERLAY: the amiibo files, scripts/oot_amiibo_overlay.py). Header-only, shared by the host's rom mount (hle_fs.c rom_overlay_env) and the launcher's checks
-// (hle_mods.c, Mods.swift), and tested by tests/t_mods.c without the host.
+// (hle_mods_api.c, Mods.swift), and tested by tests/t_mods_zip.c without the host.
 //
 // DM_MODS = the enabled mods' romfs folders, ':'-separated, the one that wins first (the launcher writes it at Play, in the order of its list: top wins).
 // The rom mount then reads, for each file, the first of:  [merged size table] : mod 1 : mod 2 : ... : the app's overlay (amiibo-nolimit/ first) : the game's RomFS.

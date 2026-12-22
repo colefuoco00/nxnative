@@ -1,4 +1,4 @@
-// The mods functions the launcher calls (hle_mods.c; Mods.swift through DmIOS-Bridging-Header.h). The game files they compare against come from the environment main.m sets
+// The mods functions the launcher calls (hle_mods_api.c; Mods.swift through DmIOS-Bridging-Header.h). The game files they compare against come from the environment main.m sets
 // before the launcher: DM_ROMFS, DM_ROMFS_OVERLAY (the app's own replacements) and DM_MODS_RSTB (the size table, mods.h).
 #pragma once
 #include <stddef.h>

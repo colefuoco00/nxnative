@@ -12,6 +12,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Check:** `t_movie_vpx.c` generates stereo and six-channel AAC with the system encoder. Replaying packet zero without a reset produces different PCM (negative control); after Flush, including repeated Flush, the original PCM and 1,024-sample frame count return exactly. Passed with AddressSanitizer and UBSan, alongside the Vorbis flush/window and VP8/VP9 checks. The encoder requires access to macOS's codec service.
 - **Found on:** focused regression during Mortal Kombat 11's movie audio investigation (`0100F2200C984000`). The saved game run had no audio-device underruns; the owner subsequently reported working playback. No quantitative steady-playback lip-sync or stutter benchmark was recorded.
 
+### AAC's configuration comes as `esds`; HE-AAC is decoded with SBR
+
+- **Symptom:** a movie's sound plays at twice the speed and stutters, a gap after every packet, and sounds dull; the host log shows the movie's AudioOut underrunning in about half its device callbacks while the game's own output has none, and `[movie] AAC: 2 channels 24000 Hz, AudioSpecificConfig 2 bytes (object type 2)` for a stream that is HE-AAC.
+- **Cause:** this SDK's demuxer hands AAC's configuration to the decoder as `esds` (the MP4's ES descriptor), as it hands H.264's as `avcc`, not as `csd-0`; the host read only `csd-0`, so with `Configure (AAC): … headers 0 + 0 bytes` `md_aac_open` built an AAC-LC configuration from the reported 24 kHz. An HE-AAC stream (AAC-LC 24 kHz with backward-compatible SBR to 48 kHz) then went through AudioToolbox's plain AAC decoder, which ignores SBR: 1,024 samples at 24 kHz per packet where the SDK's FDK-AAC gives 2,048 at 48 kHz. A player that copies each decoded frame into a 48 kHz `AudioOut` fills half the time, without the top octave. An explicit HE-AAC configuration (object type 5 or 29) also went through the plain decoder.
+- **Fix:** `Configure` (`hle_movie.c`) takes the AudioSpecificConfig from `esds` (ES_Descriptor › DecoderConfigDescriptor › DecoderSpecificInfo) when there is no `csd-0`; `aac_asc_sbr` reads SBR from explicit and backward-compatible signalling (sync `0x2b7`, extension object type 5, `sbrPresentFlag`); such a stream opens AudioToolbox's HE decoder (`kAudioFormatMPEG4AAC_HE`) at the SBR rate, 2,048 samples a packet. `sample-rate` and `GetOutputBufferSize` follow the decoded rate and frame size. AAC-LC is decoded at its own rate as before; nothing is resampled. AudioToolbox does not detect implicit SBR from a bare AAC-LC configuration, so a stream whose SBR is signalled nowhere stays AAC-LC.
+- **Check:** `t_movie_vpx` (`aac_he_esds`): `esds` with and without version and flags, cut short; explicit and backward-compatible SBR; real HE-AAC packets from AudioToolbox's encoder, configured through its own `esds`, decode to 2,048 samples a packet at 48 kHz. Pikmin 3 Deluxe's opening movie: `Configure (AAC): 2 channels 24000 Hz, headers 5 + 0 bytes (from esds)`, `AAC: 2 channels 24000 Hz, SBR to 48000 Hz`; its AudioOut got 116.0 s of sound for the 116.01 s movie.
+- **Found on:** [Pikmin 3 Deluxe 1.2.0](../../dm/games/0100F4C009322000/README.md) (`CMCmn/movie/openingMovie.mp4`, AudioSpecificConfig `13 10 56 e5 98`; its other AAC movies are AAC-LC at 48 kHz).
+
 ### Native texture buffers with zero capacity
 
 - **Symptom:** `[RED] movie: client buffer in native-texture mode is 0 bytes, needs 8 (a texture object)` and `movieStatus_ErrorBadValue`; opening logos or movies do not display.
@@ -63,6 +71,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** `md_format` sets the MIME type of the decoded data through the SDK's `MediaData::SetString`. The video output reports `video/raw` and PCM reports `audio/raw`.
 - **Check:** `t_movie_avc` checks both output types. Wargroove's intro writes 1920 × 1080 NVN textures, plays its AAC audio and proceeds to the menu.
 - **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
+
+### Output format includes `frame-rate`
+
+- **Symptom:** a movie freezes forever on its first frame after decoding begins.
+- **Cause:** `movie::Decoder::Configure` ignored the input `MediaData`'s `frame-rate` key, and `md_format` (`GetOutputFormat` / `GetOutputBufferFormat`) never set `frame-rate`. Luca System's `MoviePlayer::Play` (`main+0x22440c` in Stella of The End) reads `frame-rate` from `GetOutputFormat`'s `MediaData` and computes its frame interval as `1000.0f / (float)fps`; with the key absent (`0`), the interval became `+Inf` and presentation never advanced past frame 1.
+- **Fix:** `h_movie_Configure` (`hle_movie.c`) reads `frame-rate` from the configure `MediaData` via `md_g_find_i32` (resetting to 0 when omitted or non-positive), and `md_format` writes `frame-rate` on video output formats via `md_g_set_i32` (falling back to `30` when unset, matching Tegra OMX's default video port rate). Audio decoders do not emit `frame-rate`.
+- **Check:** `t_movie_avc` (`frame_rate_format`) verifies `Configure` → `GetOutputFormat` / `GetOutputBufferFormat` propagation (60, 24), default 30 when omitted or zero, and omission on audio decoders.
+- **Found on:** [Stella of The End](../../dm/games/01007200201C8000/README.md) ([PR #1674](https://github.com/seedds/nxnative/pull/1674)) and [Summer Pockets REFLECTION BLUE](../../dm/games/0100273013ECA000/README.md) ([PR #1677](https://github.com/seedds/nxnative/pull/1677)).
 
 ### `nv12-colorspace` picks the game's YUV matrix
 
@@ -164,6 +180,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** for `D0` the host frees the object with the game's `operator delete` after its own state.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md).
 
+### H.264 end-of-sequence and end-of-stream NAL units
+
+- **Symptom:** An H.264 MP4 movie plays cleanly to the end, then logs `[RED] movie: AVC decode submission failed (-12909, first case)` right before `Flush` / `Stop`.
+- **Cause:** The movie ends with a sample holding only an H.264 End-of-Sequence NAL unit (`00 00 00 01 0a`, NAL type `10`, no VCL slice). `au_add` in `hle_movie_avc.c` skipped only Access Unit Delimiters (type `9`) and submitted the non-picture NAL unit to VideoToolbox, which returns `kVTVideoDecoderBadDataErr` (`-12909`).
+- **Fix:** `au_add` in `dm/host/hle_movie_avc.c` skips NAL types `10` (End of Sequence) and `11` (End of Stream) alongside type `9` (Access Unit Delimiter), so packets carrying only those delimiters return `0` without submitting an empty picture to VideoToolbox.
+- **Found on:** [RichMan11](../../dm/games/0100ACB0187C0000/README.md#found-on-this-game) (`Data/StreamingAssets/movie.mp4`, sample `1419`).
+- **Check:** `t_codec_video` (`dm/host/tests`) submits standalone NAL type `10` and `11` packets through real VideoToolbox after a decoded frame and verifies zero errors and zero `[RED]` logs.
+
 ### H.264 drain at the end of a stream goes on with released slots
 
 - **Symptom:** the game never leaves a movie that has played to its end; the last picture stays on screen.
@@ -204,6 +228,13 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Found on:** [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (1.0.1a, CRI Sofdec2, H.264 High, NV12).
 - **Check:** `t_movie_avc` (`dm/host/tests`) runs the drain through `md_pump` with synthetic pictures, with all output slots free and with two, and checks the SPS reader (POC types, scaling lists, chroma formats, truncated input). The game's `smoke.tsv` lets its intro finish without a skip press. On the Mac from a fresh save, the host before this fix never closed the intro's decoder in 180 s; the drain alone (with the old reorder depth of 4) and the drain with POC type 2's depth of 0 both had all 1,141 pictures out and the decoder closed, and the latter's screenshot shows Golden Playhouse.
 - **Open:** CRI hands the decoder zero timestamps. B-picture ordering now works for frame-coded POC type 0 streams including adaptive/long-term reference marking ([H.264 B-frames with adaptive marking and zero timestamps](#h264-b-frames-with-adaptive-marking-and-zero-timestamps)), and remains unavailable only for field pictures or POC type 1. Catherine's later story movies and its movies on the iPhone have not been checked one by one.
+
+### Unreal carries a negative frame interval into the next movie
+
+- **Symptom:** a movie following a short clip stays black while subtitles advance. The player acquires every video output but never calls `GetOutputBuffer` for a picture. Holding Plus still skips it.
+- **Cause:** Unreal's Switch player uses the difference between consecutive picture timestamps to join loops. Its output handler also counted the empty end-of-stream marker. Subtracting the last picture's time from the marker's zero wrote a negative interval into a variable shared across movies. The next movie added it to the first timestamp, which wrapped to a large unsigned value. The fetch loop waits for the playback clock to pass that value.
+- **Fix:** the engine rule in [engine_patches.py](../../dm/tools/engine_patches.py) locates the `AcquireOutputBufferIndex` output handler structurally. It queues end markers via the existing raw timestamp path, leaving the picture clock alone. This works around the engine's bookkeeping bug and preserves the decoder's [separate end marker](#no-picture-carries-the-end-of-stream-flag).
+- **Found on:** [Travis Strikes Again: No More Heroes](../../dm/games/010011600C946000/README.md#movies).
 
 ## Output slots
 
@@ -509,3 +540,11 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - **Fix:** a function-matched cut in the profile ([`patches.py`](../../dm/games/0400486024DEC000/patches.py), `MATCH_CUTS`, one patch of both draws): the frame becomes the player's own count of pictures taken (the player's `+0xc`, which its update adds to and its start clears, as the movie's start clears `+0x2f8`). It is the game's code because the counter is the game's.
 - **Check:** frames forced to two vsyncs (`DM_TEST_PRESENT_LAG=1,20`) from an empty save into the opening, a shot every 4 s: with both cuts every subtitle and the logo on the picture they have at 60 fps, the movie through all 9,254 pictures; with the picture cut alone the subtitles at about twice their times and the logo missing.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate) ([issue 1501](https://github.com/seedds/nxnative/issues/1501), [PR #2072](https://github.com/seedds/nxnative/pull/2072)), shot times in its note.
+
+### VP9 row-MT allocation failure leaves stale dimensions and crashes on the next frame
+
+- **Symptom:** `[RED] movie: VP9 decode error (first case, … bytes): Memory allocation error Failed to allocate row_mt_worker_data->dqcoeff[plane]`, followed on a later packet by `CRASH sig=11 addr=0 pc=_platform_memset+… lr=vp9_decode_frame+…` (`x0=0`, `x2=sb_rows * sb_cols`, e.g. `0x1fe` for 1920×1080).
+- **Cause:** in vendored `libvpx` (`vp9/decoder/vp9_decoder.c`, `vp9_dec_alloc_row_mt_mem`), `row_mt_worker_data->num_jobs` and `num_sbs` were written before allocating `recon_sync_mutex`, `recon_sync_cond`, `dqcoeff[0..2]`, `eob[0..2]`, `partition`, `recon_map`, and `thread_data`. When any `CHECK_MEM_ERROR` jumped out on OOM (e.g. `dqcoeff[1]` failing under iOS virtual address space exhaustion), the partially allocated buffers stayed leaked and `num_sbs`/`num_jobs` stayed populated with `NULL` pointers. On the next same-size or smaller frame, `read_uncompressed_header` (`vp9_decodeframe.c`) saw `num_sbs <= row_mt_worker_data->num_sbs`, skipped reallocation, and `decode_tiles_row_wise_mt` called `memset(row_mt_worker_data->recon_map, 0, sb_rows * sb_cols)`. In addition, `vp9_dec_free_row_mt_mem` did not reset `num_jobs`/`num_sbs` to `0`, `vp9_jobq_alloc` did not deinit/reset `jobq_buf`/`jobq_size` before resizing, and `vp9_decoder_remove` called `vp9_jobq_deinit` even when `jobq_buf` had never been allocated.
+- **Fix:** general (`host`, `dm/third_party/libvpx/vp9/decoder/vp9_decoder.c` and `vp9_decodeframe.c`). `vp9_dec_free_row_mt_mem` resets `num_jobs = 0` and `num_sbs = 0`; `vp9_dec_alloc_row_mt_mem` rolls back partial allocations through `vp9_dec_free_row_mt_mem` before calling `vpx_internal_error` and sets `num_sbs` only after all allocations succeed; `vp9_jobq_alloc` deinits and clears `jobq_buf`/`jobq_size` before allocating a larger queue; `vp9_decoder_remove` guards `vp9_jobq_deinit` on `jobq_buf != NULL`.
+- **Check:** `make -C dm/host/tests GAME=010015100B514000 build/t_movie_vpx && dm/host/tests/build/t_movie_vpx` (`vp9_row_mt_oom_recovery` injects OOM at every single-threaded decode-setup allocation through `jobq_buf` and `tile_worker_data`, verifying immediate rollback of partial row-MT allocations, clean same-size keyframe retry, and leak-free `vpx_codec_destroy`).
+- **Found on:** [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md#found-on-this-game) ([issue #4296](https://github.com/seedds/nxnative/issues/4296), reported on an iPhone 17 Pro under NX2Apple v1.5.5 where unentitled iOS VA exhaustion triggered the `dqcoeff[1]` OOM).

@@ -96,13 +96,53 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static bool IsNormalNonZeroConstF32(Operand v) =>
             TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
 
+        private static bool TryUnwrapNeg32(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation op && op.Inst == (Instruction.FP32 | Instruction.Negate))
+            {
+                inner = op.GetSource(0);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
         // nxnative: FMNMX and HMNMX2 order -0 below +0 whatever the operand order: min(+0, -0) is -0 and max(+0, -0) is +0. Metal's fmin and fmax may return
         // either zero. Where both operands are zeros, the minimum is their bits ORed (-0 if either is) and the maximum their bits ANDed (+0 unless both are -0).
         // The test is on the bits, so a NaN (never a zero) keeps fmin and fmax's own result and fast math, which assumes no signed zeros, cannot fold it away.
         // When either operand is a non-zero constant, bothZero is always false and the signed-zero tie-break is omitted; a constant predicate emits only one side.
+        // Identical operands (min/max(x, x) = x) and opposite-sign operands (max(x, -x) = |x|, min(x, -x) = -|x|, which NVIDIA compilers emit for abs(x))
+        // satisfy the signed-zero ordering directly and avoid the 7-op tie-break expansion (which in UE4's DiaphragmDOF gather kernels pushed AGX3 / applegpu_g17*
+        // and g18p past an LLVM backend encoding failure, issue #4093).
         public static Operand FPMinMax(EmitterContext context, Operand isMin, Operand a, Operand b)
         {
             bool hasConstPred = TryGetConstPred(isMin, out bool pickMin);
+            if (IsSameFloatOperand(a, b))
+            {
+                return a;
+            }
+
+            Operand oppBase = null;
+            if (TryUnwrapNeg32(b, out Operand nb) && IsSameFloatOperand(a, nb))
+            {
+                oppBase = a;
+            }
+            else if (TryUnwrapNeg32(a, out Operand na) && IsSameFloatOperand(na, b))
+            {
+                oppBase = b;
+            }
+
+            if (oppBase != null)
+            {
+                Operand absVal = context.FPAbsolute(oppBase);
+                if (hasConstPred)
+                {
+                    return pickMin ? context.FPNegate(absVal) : absVal;
+                }
+                return context.ConditionalSelect(isMin, context.FPNegate(absVal), absVal);
+            }
+
             if (IsNonZeroConstF32(a) || IsNonZeroConstF32(b))
             {
                 if (hasConstPred)
@@ -140,16 +180,92 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // Flush denormals for an FP32 comparison: skip flushing one operand when the other is a normal non-zero constant (|c| >= FLT_MIN or ±Inf),
-        // because every denormal compares identically to 0.0 against c under all 16 IEEE/SASS comparison modes.
+        // because every denormal compares identically to 0.0 against c under all 16 IEEE/SASS comparison modes. Also skip flushing when both
+        // operands denote the exact same value, because cmp(ftz(x), ftz(x)) === cmp(x, x) for all 16 modes.
         public static (Operand A, Operand B) FlushDenormalForCompare(EmitterContext context, Operand a, Operand b, bool ftz)
         {
-            if (!ftz)
+            if (!ftz || IsSameFloatOperand(a, b))
             {
                 return (a, b);
             }
             Operand fa = IsNormalNonZeroConstF32(b) ? a : FlushDenormal(context, a);
             Operand fb = IsNormalNonZeroConstF32(a) ? b : FlushDenormal(context, b);
             return (fa, fb);
+        }
+
+        public static bool TryUnwrapFlushDenormal(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation sel &&
+                sel.Inst == Instruction.ConditionalSelect &&
+                sel.GetSource(1).Type == OperandType.Constant &&
+                sel.GetSource(1).Value == 0 &&
+                sel.GetSource(0).AsgOp is Operation lt &&
+                lt.Inst == (Instruction.FP32 | Instruction.CompareLess) &&
+                lt.GetSource(1).Type == OperandType.Constant &&
+                lt.GetSource(1).Value == 0x00800000 &&
+                lt.GetSource(0).AsgOp is Operation abs &&
+                abs.Inst == (Instruction.FP32 | Instruction.Absolute) &&
+                IsSameFloatOperand(abs.GetSource(0), sel.GetSource(2)))
+            {
+                inner = sel.GetSource(2);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
+        // True when two float operands provably denote the exact same value (same register/constant/cbuf/SSA local,
+        // or identical unary FP Abs/Neg/FTZ wrappers around the same value).
+        public static bool IsSameFloatOperand(Operand a, Operand b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+
+            if (a.Type == b.Type && a.Type is OperandType.Register or OperandType.Constant or OperandType.ConstantBuffer)
+            {
+                return a.Value == b.Value;
+            }
+
+            if (a.AsgOp is Operation oa && b.AsgOp is Operation ob && oa.Inst == ob.Inst)
+            {
+                if (oa.Inst is (Instruction.FP32 | Instruction.Absolute) or (Instruction.FP32 | Instruction.Negate)
+                            or (Instruction.FP64 | Instruction.Absolute) or (Instruction.FP64 | Instruction.Negate))
+                {
+                    return IsSameFloatOperand(oa.GetSource(0), ob.GetSource(0));
+                }
+
+                if (TryUnwrapFlushDenormal(a, out Operand ua) && TryUnwrapFlushDenormal(b, out Operand ub))
+                {
+                    return IsSameFloatOperand(ua, ub);
+                }
+            }
+
+            return false;
+        }
+
+        // Unwrap Abs / Neg / FTZ wrappers when feeding IsNan: isnan(|x|) === isnan(-x) === isnan(ftz(x)) === isnan(x).
+        public static Operand UnwrapForIsNan(Operand v)
+        {
+            while (true)
+            {
+                if (TryUnwrapFlushDenormal(v, out Operand inner))
+                {
+                    v = inner;
+                }
+                else if (v.AsgOp is Operation op &&
+                         op.Inst is (Instruction.FP32 | Instruction.Absolute) or (Instruction.FP32 | Instruction.Negate)
+                                 or (Instruction.FP64 | Instruction.Absolute) or (Instruction.FP64 | Instruction.Negate))
+                {
+                    v = op.GetSource(0);
+                }
+                else
+                {
+                    return v;
+                }
+            }
         }
 
         private readonly struct OpEmitter

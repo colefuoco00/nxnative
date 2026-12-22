@@ -181,23 +181,28 @@ static uint32_t shared_svc(int svc, uint32_t handle, uintptr_t addr, size_t size
     return (uint32_t)regs[0];
 }
 static void readonly_shared_memory(void) {
-    uintptr_t addr = alias + 0x10000;
+    uintptr_t addr = stack + 0x10000;
     size_t size = sizeof readonly_bytes;
     assert(shared_svc(0x13, 0, addr, size, 1) == 0xe401u);
-    assert(shared_svc(0x13, 0x1042, addr, size, 3) != 0);
-    assert(!pages(1, addr, size));
+    assert(shared_svc(0x13, 0x1042, addr, size, 3) == 0xd801u);
+    assert(shared_svc(0x13, 0x1042, heap, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias - memory_getpagesize(), size, 1) == 0xdc01u);
+    assert(!pages(1, alias, size));
+    assert(!map(addr, alias, size));
     assert(shared_svc(0x13, 0x1042, addr, size, 1) == BAD);
-    assert(!pages(0, addr, size));
-    assert(!shared_svc(0x13, 0x1042, addr, size, 1));
-    expect(addr, addr, size, 6, 0, 1);
-    assert(!memcmp((void *)addr, readonly_bytes, size));
-    assert(pages(1, addr, size) == BAD && pages(0, addr, size) == BAD);
-    assert(shared_svc(0x13, 0x1042, addr, size, 1) == BAD);
-    assert(!shared_svc(0x14, 0x1042, addr, size, 0));
-    assert(query(addr).state == 0);
-    assert(!pages(1, addr, size));
-    assert(*(uint8_t *)addr == 0 && *(uint8_t *)(addr + size - 1) == 0);
-    assert(!pages(0, addr, size));
+    assert(!unmap(addr, alias, size));
+    const uintptr_t destinations[] = {addr, (uintptr_t)g_as};
+    for (size_t i = 0; i < sizeof destinations / sizeof *destinations; i++) {
+        uintptr_t dst = destinations[i];
+        assert(!shared_svc(0x13, 0x1042, dst, size, 1));
+        expect(dst, dst, size, 6, 0, 1);
+        assert(!memcmp((void *)dst, readonly_bytes, size));
+        assert(shared_svc(0x13, 0x1042, dst, size, 1) == BAD);
+        assert(!shared_svc(0x14, 0x1042, dst, size, 0));
+        assert(query(dst).state == 0);
+    }
+    assert(!pages(0, alias, size));
 }
 static void transfer_memory_setup(void) {
     uintptr_t addr = alias + 0x10000;
@@ -781,7 +786,6 @@ static void file_bss(void) {
     memset(bss + bss_len - pg, 0xa5, pg);
     double d1 = guest_file_dirty(NULL, pg);
     assert(d1 >= d0 + 2.0 * pg);
-    guest_file_scan(NULL, pg);
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {
@@ -913,6 +917,7 @@ static void *helper_arg, *helper_stack;
 static size_t helper_size;
 static int helper_started, helper_destroyed, helper_freed;
 void dm_thread_mark_host(void) {}
+void dm_thread_register_host(int prio) { (void)prio; }
 uint32_t thr_cur_handle(void) { return 0x1001; }
 static void *helper_malloc(size_t n) {
     assert(n < 0x200000); assert(!resize(0x200000));
@@ -957,6 +962,7 @@ static void layout_order(void) {
     assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == g_stack_cap);
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
     if (DM_GAME_MEM_ALIAS_ALIGN) assert(info(I_AliasAddr) % DM_GAME_MEM_ALIAS_ALIGN == 0);
+    if (DM_GAME_MEM_39BIT) assert(info(I_AslrAddr) + info(I_AslrSize) <= UINT64_C(1) << 39);   // mem_39bit: the whole block below 2^39
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
 }
@@ -1045,6 +1051,33 @@ static void ios_va_expansion(void) {
     assert(p == MAP_FAILED && got_st == base_st && got_al == base_al && errno == ENOMEM);
     mmap_size_limit = 0;
 }
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+static void mem_39bit_reservation(void) {
+    const uint64_t top = UINT64_C(1) << 39;
+    const size_t front = (size_t)2 << 30, gb = (size_t)1 << 30;
+    size_t got = 0;
+    // Normal Mac probe: shrinks below 64 GB to the largest candidate that fits below 2^39.
+    uint8_t *p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got >= 2 * gb && got <= SWITCH_ALIAS);
+    assert((uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Exact request (want == floor, as when DM_ALIAS_SIZE is set): honors that exact size when it fits below 2^39.
+    p = reserve_below_2_39(front, 0, 2 * gb, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 2 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Tight ceiling: steps down to the largest fitting candidate (4 GB under front + 5 GB).
+    mmap_size_limit = front + 5 * gb;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 4 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Nothing fits at or above floor: returns MAP_FAILED cleanly so mem_init_once falls back to reserve_guest_as.
+    mmap_size_limit = front + gb;
+    got = 0;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p == MAP_FAILED && got == 0);
+    mmap_size_limit = 0;
+}
+#endif
 static void snowdrop_pools_gate(void) {
     // Exercise OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES across Mac (64 GB), entitled iOS (16 GB),
     // unentitled iOS (4.375 GB), DM_KEEP_ALIAS_CUTS=1 (region_check), and fail-safe field validation.
@@ -1113,6 +1146,164 @@ static void snowdrop_pools_gate(void) {
     g_alias_cap = saved_cap;
     if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
 }
+static void monolith_region_gate(void) {
+    // Exercise OBS_MONOLITH_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB single-container
+    // and 34 GB dual-container with and without SDK region tracking), unentitled iOS (4.375 GB), and zero-room fallback.
+    size_t saved_cap = g_alias_cap;
+    int saved_calls = atomic_load(&g_monolith_calls);
+    uint64_t saved_res = atomic_load(&g_monolith_reserved);
+    int saved_nrgn = g_nrgn;
+    uint64_t regs[31];
+
+    // 1. Mac 128 GB alias: single and dual containers both keep native 60 GB.
+    g_alias_cap = SWITCH2_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    region_t r1 = {.off = 0x3e00000, .size = MONOLITH_REGION_ORIG};
+    region_t *saved_rgn = g_rgn; int saved_rgn_cap = g_rgn_cap;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 2. Entitled iOS 16 GB probed alias (XC3 / XCX SW2, 1 container): gets 15.6875 GB (0x3ec000000),
+    // leaving 256+ MB for the 64 MB extra region and keeping the 4 GB first arena + 9 GB physical probe viable.
+    g_alias_cap = IOS_PROBE_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x3ec000000));
+
+    // 3. Entitled iOS 34 GB alias (XC2 SW2, 2 containers): splits evenly (~16.84 GB each) with g_rgn tracking.
+    g_alias_cap = UINT64_C(0x880000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    uint64_t c1 = regs[0];
+    assert(c1 == UINT64_C(0x436000000));
+    r1.off = 0x3e00000; r1.size = c1;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    uint64_t c2 = regs[0];
+    assert(c2 == UINT64_C(0x436000000));
+    assert(0x3e00000 + c1 + c2 + 0x10000000 <= g_alias_cap);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 4. Fallback when SDK region gates did not populate g_rgn: call 2 still accounts for call 1's reservation.
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+
+    // 5. Unentitled iOS 4.375 GB alias and zero-room edge case (never returns 0).
+    g_alias_cap = UINT64_C(0x118000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x104000000));
+    g_alias_cap = 0x10000000;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    g_alias_cap = saved_cap;
+    atomic_store(&g_monolith_calls, saved_calls);
+    atomic_store(&g_monolith_reserved, saved_res);
+    g_nrgn = saved_nrgn;
+}
+static void re_engine_region_gate(void) {
+    // Exercise OBS_RE_ENGINE_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB probed alias
+    // with QMI fn 1 before VA and QMI fn 2 after VA), intermediate 8 GB alias, unentitled iOS (4.375 GB),
+    // and DM_KEEP_ALIAS_CUTS=1 (region_check).
+    size_t saved_cap = g_alias_cap;
+    uint64_t saved_va = atomic_load(&g_re_va_size);
+    uint64_t saved_gpu = atomic_load(&g_re_gpu_cap);
+    int saved_nrgn = g_nrgn;
+    region_t *saved_rgn = g_rgn; int saved_rgn_cap = g_rgn_cap;
+    const char *prev_keep = getenv("DM_KEEP_ALIAS_CUTS");
+    char saved_keep[64]; int had_keep = prev_keep != NULL;
+    if (had_keep) snprintf(saved_keep, sizeof saved_keep, "%s", prev_keep);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    uint64_t regs[31];
+    const int p_va = 3;                // x3, is_gpu = 0
+    const int p_gpu_pre = 10 | (1 << 5); // x10, is_gpu = 1
+    const int p_gpu_ret = 9 | (1 << 5);  // x9, is_gpu = 1
+
+    // 1. Mac 128 GB alias: QMI fn 1 -> VA -> (VA reserved in g_rgn) -> QMI fn 2 all keep native 32 GB / 16 GB.
+    g_alias_cap = SWITCH2_ALIAS;
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    assert(regs[10] == RE_ENGINE_GPU_ORIG && regs[3] == RE_ENGINE_VA_ORIG);
+    region_t r_va = {.off = 0x4410000, .size = regs[3]};
+    g_rgn = &r_va; g_nrgn = 1; g_rgn_cap = 1;
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[9] == RE_ENGINE_GPU_ORIG);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 2. Entitled iOS 16 GB probed alias: QMI fn 1 and QMI fn 2 agree across VA reservation, and VA + GPU + headroom fit 16 GB.
+    g_alias_cap = IOS_PROBE_ALIAS;
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    uint64_t va16 = regs[3], gpu16 = regs[10];
+    uint64_t pool_bound = (uint64_t)DM_GAME_APP_POOL;
+    if (!pool_bound || pool_bound > RE_ENGINE_GPU_ORIG) pool_bound = RE_ENGINE_GPU_ORIG;
+    if (pool_bound == UINT64_C(0x240000000)) {
+        // Switch 2 9 GB app_pool: 8.34375 GB VA (0x216000000) + 7.3203125 GB GPU cap (0x1d4800000).
+        assert(va16 == UINT64_C(0x216000000) && gpu16 == UINT64_C(0x1d4800000));
+    } else {
+        assert(va16 > RE_ENGINE_VA_COMPACT && gpu16 >= RE_ENGINE_GPU_COMPACT);
+    }
+    uint64_t gpu_used16 = gpu16 < pool_bound ? gpu16 : pool_bound;
+    assert(0x3e00000 + va16 + gpu_used16 + STDALLOC_LATER <= g_alias_cap);
+    r_va.size = va16; g_rgn = &r_va; g_nrgn = 1; g_rgn_cap = 1;
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[9] == gpu16);   // post-VA QMI fn 2 gets the exact same cap as pre-VA QMI fn 1
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 3. Intermediate 8 GB alias: scales proportionally and fits inside 8 GB.
+    g_alias_cap = UINT64_C(0x200000000);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_ret);
+    uint64_t gpu_used8 = regs[9] < pool_bound ? regs[9] : pool_bound;
+    assert(regs[3] >= RE_ENGINE_VA_COMPACT && regs[9] >= RE_ENGINE_GPU_COMPACT);
+    assert(0x3e00000 + regs[3] + gpu_used8 + STDALLOC_LATER <= g_alias_cap);
+
+    // 4. Unentitled iOS 4.375 GB alias: exact compact 1.25 GB VA + 2.75 GB GPU cap.
+    g_alias_cap = UINT64_C(0x118000000);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[3] == RE_ENGINE_VA_COMPACT && regs[10] == RE_ENGINE_GPU_COMPACT && regs[9] == RE_ENGINE_GPU_COMPACT);
+
+    // 5. DM_KEEP_ALIAS_CUTS=1 on 128 GB Mac (region_check): forces compact 1.25 GB VA + 2.75 GB GPU cap.
+    g_alias_cap = SWITCH2_ALIAS;
+    setenv("DM_KEEP_ALIAS_CUTS", "1", 1);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_pre);
+    assert(regs[3] == RE_ENGINE_VA_COMPACT && regs[10] == RE_ENGINE_GPU_COMPACT);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    g_alias_cap = saved_cap;
+    atomic_store(&g_re_va_size, saved_va);
+    atomic_store(&g_re_gpu_cap, saved_gpu);
+    g_rgn = saved_rgn; g_nrgn = saved_nrgn; g_rgn_cap = saved_rgn_cap;
+    if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
         mem_init();
@@ -1136,6 +1327,27 @@ int main(int argc, char **argv) {
         stack_placement();
         return 0;
     }
+#if !TARGET_OS_IPHONE && DM_GAME_MEM_39BIT
+    // A gap just large enough for the profile must still work when the Mac's 2 GB stack would not fit.
+    if (!getenv("DM_STACK_SIZE") && !getenv("DM_ALIAS_SIZE")) {
+        pid_t p = fork(); assert(p >= 0);
+        if (!p) {
+            mmap_size_limit = DM_GAME_MEM_RESERVE;
+            mem_init();
+            assert(info(I_StackSize) == DM_GAME_MEM_STACK && info(I_AliasSize) == DM_GAME_MEM_ALIAS);
+            layout_order();
+            _exit(0);
+        }
+        int st = 0;
+        assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+#endif
+    // SVC 0x07 ExitProcess: the SDK's exit/_exit path ends with it, and it must end the process rather than return into nn::diag::Abort
+    // (Portal 2's LAN crash: Plat_ExitProcess → _exit → svcExitProcess fell through to an empty diag abort). A child process checks the exit status.
+    { pid_t p = fork(); assert(p >= 0);
+      if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
+      int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     pthread_t threads[8]; uint64_t addresses[8];
     for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, init_worker, &addresses[i]));
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
@@ -1146,7 +1358,8 @@ int main(int argc, char **argv) {
         assert(info(I_StackSize) == DM_SWITCH_STACK);
     if (!getenv("DM_ALIAS_SIZE")) {
         size_t want_alias = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
-        assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+        if (DM_GAME_MEM_39BIT) assert(info(I_AliasSize) >= ((size_t)2 << 30) && info(I_AliasSize) <= want_alias);   // mem_39bit: what fits below 2^39
+        else assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
 #if !__has_feature(address_sanitizer)
         assert((uint64_t)(uintptr_t)g_as + g_reserve < UINT64_C(1) << 40);
 #endif
@@ -1164,6 +1377,27 @@ int main(int argc, char **argv) {
     uint64_t unknown_info[31] = {0, 0x55};
     svc_dispatch(0x29, unknown_info, 0);
     assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
+    {
+        // Unimplemented SVCs log a single [RED] line and keep returning 0.
+        int pfd[2], saved_err = dup(STDERR_FILENO);
+        assert(saved_err >= 0 && !pipe(pfd));
+        fflush(stderr);
+        assert(dup2(pfd[1], STDERR_FILENO) >= 0);
+        close(pfd[1]);
+        uint64_t unimpl1[31] = {1, 2, 3}, unimpl2[31] = {4, 5, 6};
+        assert(svc_dispatch(0xfe, unimpl1, 0) == 0 && unimpl1[0] == 0);
+        assert(svc_dispatch(0xfe, unimpl2, 0) == 0 && unimpl2[0] == 0);
+        fflush(stderr);
+        assert(dup2(saved_err, STDERR_FILENO) >= 0);
+        close(saved_err);
+        char buf[512] = {0};
+        ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+        close(pfd[0]);
+        assert(n > 0);
+        char *first = strstr(buf, "[RED] SVC 0xfe ");
+        assert(first && strstr(first, "(placeholder returns success)"));
+        assert(!strstr(first + 1, "[RED] SVC 0xfe "));
+    }
     // Offline NRO copies are not extra guest memory: the game allocates their buffers in its heap. Ordinary modules' large bss still counts.
     g_nmod = 2;
     g_mod[0] = (module_t){.size=0x10000000, .file_image_len=0x100000, .patch_off=-0x2000000};
@@ -1181,8 +1415,13 @@ int main(int argc, char **argv) {
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
     snowdrop_pools_gate();
+    monolith_region_gate();
+    re_engine_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     ios_va_expansion();
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+    mem_39bit_reservation();
+#endif
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

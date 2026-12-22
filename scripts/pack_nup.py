@@ -12,7 +12,7 @@
 # Writes, under the build folder (<folder of the .nup>/<title ID>_build unless --work-dir names another):
 #   extract/v<version>/ExeFS/   the version's code modules
 #   extract/v<version>/RomFS.img   its RomFS as one image (dm/tools/romfs_image.py), written straight from the container: the RomFS is never unpacked into loose files
-#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG icon by its content); an update without an icon has its base game's
+#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG or WebP icon by its content); an update without an icon has its base game's
 #   extract/v<version>/romfs_programs/<index>.img   for an application of several programs (a Switch 2 Edition of a Switch 1 game), the RomFS of each program not packed, which the
 #                                       packed one mounts by program index (nn::fs::MountRom(name, index, ...), hle_fs.c); --program picks the program, default the highest index
 #   aoc/<index>.img   each DLC's RomFS (index = DLC title ID − the NACP's AddOnContentBaseId, else − base title ID − 0x1000), the host's DM_AOC_DIR
@@ -65,7 +65,7 @@ class Package:
         self.name = f'{nup.path.name} ({KINDS[self.kind]}' + (f' {self.version}' if self.kind == UPDATE else f' {self.title_id:016X}' if self.kind == ADDON else '') + ')'   # what pick_nsps prints
 
     def meta(self, *, say=None):
-        """First payload per TLV type, in SPEC §5 numbering, with wrong-size NACP records omitted."""
+        """First payload per TLV type, in SPEC §5 numbering. A package-root control.nacp fills in a missing NACP."""
         recs = {}
         b = self.nup.mm[self.meta_off:self.meta_off + self.meta_size] if self.meta_size else b''
         p = 0
@@ -80,6 +80,11 @@ class Package:
         if (control := recs.get(T_NACP)) is not None and len(control) != NACP_SIZE:
             bad_size = len(control)
             del recs[T_NACP]
+        # Some packers store control.nacp beside exefs/ and romfs/. Use the same source for scan IDs, version and extraction.
+        if T_NACP not in recs:
+            i = self.nup.child(self.root, b'control.nacp')
+            if i is not None and self.nup.files[i][1] == NACP_SIZE and nacp_like(data := self.nup.read(i)):
+                recs[T_NACP] = data
         if say is not None and not self._meta_reported:
             if shifted:
                 say(f'{self.name}: {SHIFTED}')
@@ -91,7 +96,7 @@ class Package:
         return recs
 
 
-def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG')   # a JPEG's start of image, or PNG's signature
+def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG' or (v[:4] == b'RIFF' and v[8:12] == b'WEBP'))   # a JPEG's start of image, PNG's signature, or WebP's RIFF/WEBP header
 
 
 def nacp_like(v):
@@ -136,6 +141,7 @@ class Nup:
     def __init__(self, path):
         self.path = Path(path)
         self.application, self.aoc_base, self.siblings, self.multi_program = None, None, {}, False   # scan's: the application, its add-on content base ID, the other programs, whether same-family multi-program
+        self.apart = set()   # the caller's: indexes of siblings packed into the same app as programs of their own, whose RomFS sibling_romfs leaves out
         with open(self.path, 'rb') as f:   # the map keeps its own descriptor
             try: self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError: raise Error(f'{self.path}: empty file') from None
@@ -148,9 +154,15 @@ class Nup:
         magic, hsize, _, toc_off, toc_size, toc_sha, self.blob, fsize, npkg, flags, self.uuid, _ = SUPER.unpack_from(self.mm)
         if magic[:3] != b'NUP': raise Error(f'{self.path}: not a NUP')
         if magic[3] != 1: raise Error(f'{self.path}: NUP format version {magic[3]}; this reads version 1')
-        if hsize < SUPER.size or toc_off != hsize or flags: raise Error(f'{self.path}: unsupported NUP header')
-        if fsize != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, its header says {fsize:,} (copied or downloaded partly?)')
-        if self.blob < toc_off + toc_size or self.blob % 16 or self.blob > fsize: raise Error(f'{self.path}: TOC and data regions overlap')
+        if hsize < SUPER.size or toc_off < hsize or flags: raise Error(f'{self.path}: unsupported NUP header')
+        if toc_off == hsize:   # SPEC §2: the TOC right after the header, then the blob region up to file_size
+            if fsize != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, its header says {fsize:,} (copied or downloaded partly?)')
+            if self.blob < toc_off + toc_size or self.blob % 16 or self.blob > fsize: raise Error(f'{self.path}: TOC and data regions overlap')
+        else:
+            # The TOC written last, after the data: the data then lies between the header and the TOC, and the TOC must end the file, which is what tells a cut copy.
+            # Such a producer's 0x38 and 0x40 are not blob_offset and file_size (The Witcher 3's LZ4B NUP has the file's length and the sum of its files' sizes there), so they are not read.
+            if toc_off + toc_size != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, but its table of contents ends at {toc_off + toc_size:,} (copied or downloaded partly?)')
+            self.blob, fsize = hsize, toc_off
         toc = self.mm[toc_off:toc_off + toc_size]
         self.toc_sha = toc_sha
         if hashlib.sha256(toc).digest() != toc_sha: raise Error(f'{self.path}: table of contents does not match its SHA-256 (damaged file)')
@@ -444,10 +456,16 @@ def sibling_romfs(n, k):
     if getattr(n, 'multi_program', False): return {}
     out = {}
     for idx, (_, sbase, svers) in sorted(n.siblings.items()):
+        if idx in getattr(n, 'apart', ()): continue   # packed into the same app as a program of its own, with its own RomFS (Super Mario Party Jamboree's two programs)
         u = max((v for v in svers if v <= k.version), default=None)
         d = svers[u].romfs if u is not None and svers[u].romfs != NO_DIR else sbase.romfs if sbase is not None else NO_DIR
         if d != NO_DIR: out[idx] = d
     return out
+
+
+def sibling_package(n, idx):   # (newest package, base package or None) of sibling program idx
+    _, sbase, svers = n.siblings[idx]
+    return (svers[max(svers)] if svers else sbase), sbase
 
 
 def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'
