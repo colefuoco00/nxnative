@@ -304,6 +304,16 @@ int main(int argc, char **argv) { @autoreleasepool {
       printf("right-half crop on a full-size screen: snapshot %lux%lu, bright from %d to %d (the moving square from %d, the still one to %d), generated %s\n", (unsigned long)c.width, (unsigned long)c.height, a, z, square_x(31) - W / 2, STILL + SQ - W / 2 - 1, g_snap[k7].gen_ok ? "yes" : "no");
       CHECK("a crop shown at its size is copied alone, 1:1, and shown whole", c.width == W / 2 && c.height == H && a == square_x(31) - W / 2 && z == STILL + SQ - W / 2 - 1 && g_snap[k7].gen_ok
             && !g_pq[(g_pq_in - 1) % PQ].crop[2]); }
+    // HookLink X6: back to a size it had (the right-half crop on the half-size screen): its interpolator is taken again, not made anew (each one made kept about 44 MiB,
+    // nxnative #4127), and it generates frames again after the history starts over
+    { uint64_t made0 = g_fgi_made, again0 = g_fgi_reused;
+      g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+      for (int i = 32; i < 36; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, right, 0, 0, NULL); copied(); tick(); tick(); }
+      int k8 = last_slot();
+      printf("back to a size it had: %llu interpolators made, %llu taken again (before: %llu, %llu); snapshot %lux%lu, generated %d\n", (unsigned long long)g_fgi_made,
+             (unsigned long long)g_fgi_reused, (unsigned long long)made0, (unsigned long long)again0, (unsigned long)g_snap[k8].tex.width, (unsigned long)g_snap[k8].tex.height, g_snap[k8].gen_ok);
+      CHECK("a size seen before takes its interpolator again", g_fgi_made == made0 && g_fgi_reused == again0 + 1);
+      CHECK("the interpolator taken again generates frames", g_snap[k8].gen_ok && g_snap[k8].gen.width == g_snap[k8].tex.width); }
     present_drop_for_suspend(); mtl_drain();
     printf("frame generation: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

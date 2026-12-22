@@ -41336,15 +41336,39 @@ static NSUInteger g_fg_key[3]; static int g_fg_bad;   // the interpolator's colo
 static id<MTLTexture> g_fg_depth, g_fg_motion; static int g_fg_clear;   // the depth (constant: far) and motion inputs, cleared by the first command buffer after they are made;
 // the motion is fg_motion's from X10 on (at 1/8 size), else constant (none, at half size)
 static id<MTLTexture> g_fg_tiles, g_fg_still, g_fg_keep, g_fg_pmask;   // fg_motion's tile vectors; fg_keep's still blocks and the blocks kept (4x4 px each), and its still pixels (fgmv_pstill)
+// HookLink X6: the interpolators made so far with their inputs, most recently used first, by colour format, size and motion mode. A picture that goes back to a size it had
+// (handheld and docked, Wide view on and off) takes its interpolator again instead of a new one: each MTL4FXFrameInterpolator made kept about 44 MiB that releasing it
+// never gave back (nxnative #4127, an A20 Pro's long session). Past FG_SETS sizes the least recently used set is dropped, its textures resident as before X6
+#define FG_SETS 3
+static struct fg_set { NSUInteger key[4]; id<MTL4FXFrameInterpolator> fi; id<MTLTexture> dep, mot, tiles, still, keep, pmask; int clear; } g_fg_sets[FG_SETS];   // clear: g_fg_clear's while not current
+static uint64_t g_fgi_made, g_fgi_reused;   // interpolators made and taken again (the log's frame generation lines)
+// Set i to the front of g_fg_sets (element by element: the struct holds ARC references)
+static void fg_set_front(int i) {
+    struct fg_set t = g_fg_sets[i];
+    for (; i > 0; i--) g_fg_sets[i] = g_fg_sets[i - 1];
+    g_fg_sets[0] = t;
+}
 // The interpolator for col's format and size, with its constant inputs (made again when either changes); nil when MetalFX makes none
 static id<MTL4FXFrameInterpolator> fg_for(id<MTLTexture> col) {
     NSUInteger key[3] = {col.pixelFormat, col.width, col.height};
     if (!memcmp(key, g_fg_key, sizeof key)) return g_fg_bad ? nil : g_fg_fi;
+    if (g_fg_fi) g_fg_sets[0].clear = g_fg_clear;   // the current set is at the front: whether its constant inputs are still to be cleared goes with it
     memcpy(g_fg_key, key, sizeof key); g_fg_fi = nil; g_fg_bad = 1;
+    int mv = fg_mv_on();
+    for (int i = 0; i < FG_SETS; i++) {
+        struct fg_set *c = &g_fg_sets[i];
+        if (!c->fi || memcmp(c->key, key, sizeof key) || c->key[3] != (NSUInteger)mv) continue;
+        fg_set_front(i); c = &g_fg_sets[0];
+        g_fg_depth = c->dep; g_fg_motion = c->mot; g_fg_tiles = c->tiles; g_fg_still = c->still; g_fg_keep = c->keep; g_fg_pmask = c->pmask;
+        // Not cleared again: the depth stays far and the motion none (or fg_motion's, written every frame after a barrier), and an earlier frame's interpolation may still read them
+        g_fg_clear = c->clear; g_fg_fi = c->fi; g_fg_bad = 0; g_fg_warm = 0; g_fgi_reused++;   // the history starts again, as with a new interpolator
+        MLOG("frame generation: MetalFX frame interpolator %lux%lu format %lu taken again (%llu made, %llu taken again)", (unsigned long)col.width, (unsigned long)col.height,
+             (unsigned long)col.pixelFormat, (unsigned long long)g_fgi_made, (unsigned long long)g_fgi_reused);
+        return c->fi;
+    }
     uint64_t t0 = now_ns(); NSError *err = nil;
     if (!g_fg_comp) g_fg_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
     // The depth and motion inputs at 1/8 of the picture's size, as fg_motion finds the motion (its vectors in those pixels); with no motion at half the size, as X6-X9
-    int mv = fg_mv_on();
     NSUInteger iw = mv ? MAX((col.width + 7) / 8, 16) : MAX(col.width / 2, 16), ih = mv ? MAX((col.height + 7) / 8, 16) : MAX(col.height / 2, 16);
     MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
     d.colorTextureFormat = col.pixelFormat; d.outputTextureFormat = col.pixelFormat;
@@ -41373,6 +41397,9 @@ static id<MTL4FXFrameInterpolator> fg_for(id<MTLTexture> col) {
     // The ones they replace stay resident: a generation committed before this one may still read them (they are tiny, and a size change is rare)
     [g_snap_res addAllocation:dep]; [g_snap_res addAllocation:mot]; [g_snap_res commit];
     g_fg_depth = dep; g_fg_motion = mot; g_fg_clear = 1; g_fg_fi = fi; g_fg_bad = 0; g_fg_warm = 0;
+    fg_set_front(FG_SETS - 1);   // the least recently used set makes room at the front
+    g_fg_sets[0] = (struct fg_set){{key[0], key[1], key[2], (NSUInteger)mv}, fi, dep, mot, mv ? g_fg_tiles : nil, mv ? g_fg_still : nil, mv ? g_fg_keep : nil, mv ? g_fg_pmask : nil, 1};
+    g_fgi_made++;
     fg_ensure_heap();   // nvn_fg.inc: timestamps around each interpolation, for its GPU time
     MLOG("frame generation: MetalFX frame interpolator %lux%lu format %lu (depth and motion %lux%lu%s), made in %.1f ms", (unsigned long)col.width, (unsigned long)col.height,
          (unsigned long)col.pixelFormat, (unsigned long)iw, (unsigned long)ih, mv ? (fg_keep_fmt(col.pixelFormat) ? ", motion found, HUD kept" : ", motion found; this format cannot be written, the HUD is not kept") : "", (now_ns() - t0) / 1e6);
