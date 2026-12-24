@@ -3,7 +3,10 @@
 name: smooth-macos26
 
 on:
-  workflow_dispatch:   # by hand only: GitHub calls a run failed, and mails so, when any attempt found no runner, even if every job passed in a later one
+  push:
+    branches: [smooth-check]   # started by git push fork smooth:smooth-check, as GitHub offers "Run workflow" only for workflows on the default branch. Not at every push to smooth:
+                               # GitHub calls a run failed, and mails so, when any attempt found no runner, even if every job passed in a later one
+  workflow_dispatch:
 
 permissions:
   contents: read
