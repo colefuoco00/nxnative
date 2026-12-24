@@ -261,8 +261,6 @@ class WorkflowParsing(unittest.TestCase):
         covered = check_ci.parse_covered_gfx_targets(yml_text)
         self.assertEqual(len(game), 16)
         self.assertEqual(len(profiles), 3)
-        if 't_yaz0' not in cpu_gfx:   # HookLink: the fork keeps its older tests.yml (a workflow file cannot be pushed without the workflow scope), whose CPU job lists tests main removed
-            self.skipTest("the fork's tests.yml predates main's")
         self.assertIn('t_yaz0', cpu_gfx)
         self.assertIn('t_gfx_suspend', cpu_gfx)
         self.assertTrue(set(cpu_gfx).issubset(covered))
