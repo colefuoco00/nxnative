@@ -11,6 +11,16 @@ static inline long nvn_keep_rows(const char *env, int ios) {
     }
     return ios ? 14000 : 0;
 }
+// The bytes of a prewarm list up to the end of its first <rows> rows (lines that are not empty and not a # comment); all of them when it has no more
+static inline size_t nvn_keep_cut(const char *p, size_t n, long rows) {
+    size_t i = 0;
+    for (long k = 0; i < n; ) {
+        size_t e = i; while (e < n && p[e] != '\n') e++;
+        if (e > i && p[i] != '#' && p[i] != '\r' && k++ == rows) return i;
+        i = e < n ? e + 1 : n;
+    }
+    return n;
+}
 // The memory headroom the load stops at, 0 when there is no room to load any: it spends 1.5 GB at most and leaves the game 5 GB
 static inline uint64_t nvn_keep_floor(uint64_t avail) {
     const uint64_t leave = 5ull << 30, spend = 3ull << 29;

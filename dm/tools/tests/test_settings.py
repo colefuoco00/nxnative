@@ -83,13 +83,14 @@ class IosEnvDefaults(unittest.TestCase):
         for bad in ('DM_X', 'PATH=/x', 'DM_X=a"b'):
             with self.assertRaises(ValueError): settings.game.ios_env(G(ios_env=bad))
         oot = settings.game.load('0400486024DEC000')
-        self.assertIn('#define DM_GAME_IOS_ENV "DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4"', settings.game.header_one(oot))
+        self.assertIn('#define DM_GAME_IOS_ENV "DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4 DM_TV_DOCKED=0 DM_OPMODE=0 DM_FRAME_MODE=1"', settings.game.header_one(oot))
         with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
             (Path(tmp) / 'main.fixups.tsv').write_text('')
             for gid, want in (('0400486024DEC000', '1'), ('010056B015FE8000', '0')):
                 with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': 'ios', 'GFXAPI': 'nvn'}):
                     rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
                 self.assertEqual(rows['DM_QOS_MAP']['default'], want, gid)
+                self.assertEqual(rows['DM_TV_DOCKED']['default'], '0' if want == '1' else '1', gid)
 
 
 class Arm32Modules(unittest.TestCase):

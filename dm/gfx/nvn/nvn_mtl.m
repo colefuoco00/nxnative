@@ -25640,7 +25640,7 @@ static void warm_start(void) {
     warm_budget_begin(!g_pre_tool && !compile_only);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
-        uint64_t prep_t0 = bp_now();
+        uint64_t prep_t0 = bp_now(); int list_cut = 0;
         uint8_t env_hash[32] = {0};
         int use_kcache = compile_only && !g_pre_tool && g_arch_dir && warm_keys_env_hash(env_hash);
         NSMutableArray<WarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
@@ -25663,6 +25663,10 @@ static void warm_start(void) {
                 @autoreleasepool {
                     NSData *raw = pso_manifest_read_data(p);
                     if (!raw) { MLOG("[RED] cannot read prewarm list: %s", p.UTF8String); continue; }
+                    // DM_PSO_KEEP limits what a start prepares too: the game's list holds what players everywhere drew (Ocarina of Time: 92,873 rows, some 35,000 pipelines to compile
+                    // on a first start; L10.5's 13,874 rows took 30-60 minutes). The list is cut here, so its record in warm_keys.bin is that of the part prepared
+                    size_t part = pso_keep_rows() && !(user_path && [p isEqualToString:user_path]) ? nvn_keep_cut(raw.bytes, raw.length, pso_keep_rows()) : raw.length;
+                    if (part < raw.length) { raw = [raw subdataWithRange:NSMakeRange(0, part)]; list_cut = 1; MLOG("pipeline prepare: the first %ld rows of %s (DM_PSO_KEEP)", pso_keep_rows(), p.lastPathComponent.UTF8String); }
                     uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
                     NSData *fhd = [NSData dataWithBytes:fh length:32];
                     if ([seen_fh containsObject:fhd]) continue;
@@ -25775,6 +25779,7 @@ static void warm_start(void) {
         }
         if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
         warm_finish();
+        if (list_cut) atomic_store(&g_warm_capped, 1);   // rows past the cut that a draw uses go into pso_user.tsv (pso_user_record); after warm_finish, whose archive sweep goes by the lists as cut
         if (use_kcache && new_recs.count && !atomic_load(&g_warm_stop)) {
             // Save newly recorded manifests only after warm_finish() flushed/adopted newly compiled archives and saved arch_compat.tsv.
             NSMutableArray<WarmKeyRec *> *save_list = [NSMutableArray arrayWithArray:new_recs];

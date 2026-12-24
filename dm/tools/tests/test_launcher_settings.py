@@ -216,7 +216,7 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_ROTATION', 'DM_SHOW_HEAT_BATTERY', 'DM_MIC', 'DM_MIC_GAIN', 'DM_TOUCH_HAPTICS', 'DM_PAD_THEME', 'DM_PAD_OPACITY', 'DM_WIDE_VIEW', 'DM_WIDE_HUD', 'DM_QOS_MAP', 'DM_QOS_BG', 'DM_THERMAL_CAP', 'DM_MENU_BUTTON', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})   # with HookLink's iPhone rows
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_ROTATION', 'DM_SHOW_HEAT_BATTERY', 'DM_MIC', 'DM_MIC_GAIN', 'DM_TOUCH_HAPTICS', 'DM_PAD_THEME', 'DM_PAD_OPACITY', 'DM_WIDE_VIEW', 'DM_WIDE_HUD', 'DM_QOS_MAP', 'DM_QOS_BG', 'DM_THERMAL_CAP', 'DM_MENU_BUTTON', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y', 'DM_TV_DOCKED'})   # with HookLink's iPhone rows
         menu = ios['DM_MENU_BUTTON']
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])

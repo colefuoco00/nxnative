@@ -1,6 +1,7 @@
 // DM_PSO_KEEP's limits (nvn_keep.h): how many prewarmed pipelines are loaded, at which headroom the load stops, and when the rotation leaves them alone. No Metal
 #include "../nvn/nvn_keep.h"
 #include <stdio.h>
+#include <string.h>
 static int n, bad;
 #define CHECK(c, what) do { n++; if (!(c)) { bad++; printf("FAIL: %s\n", what); } } while (0)
 int main(void) {
@@ -19,6 +20,12 @@ int main(void) {
     CHECK(!nvn_keep_hold(14000, 0, 2 * G - 1), "short of memory the rotation runs");
     CHECK(!nvn_keep_hold(0, 0, 9 * G), "with nothing loaded at start the rotation runs");
     CHECK(!nvn_keep_hold(14000, 1, 9 * G), "DM_PSO_CACHE_CAP set by hand holds");
+    const char *l = "# head\nR\t1\n\nC\t2\n# mid\nR\t3\nR\t4";
+    size_t ln = strlen(l);
+    CHECK(nvn_keep_cut(l, ln, 2) == (size_t)(strstr(l, "R\t3") - l), "the cut falls after two rows, comments and empty lines not counted");
+    CHECK(nvn_keep_cut(l, ln, 3) == (size_t)(strstr(l, "R\t4") - l), "a last row with no newline is left out");
+    CHECK(nvn_keep_cut(l, ln, 4) == ln && nvn_keep_cut(l, ln, 99) == ln, "a list with no more rows is whole");
+    CHECK(nvn_keep_cut(l, 0, 3) == 0 && nvn_keep_cut("R\t1\n", 4, 1) == 4, "an empty list, and one row");
     printf("t_keep: %d checks, %d failed\n", n, bad);
     return bad != 0;
 }
