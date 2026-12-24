@@ -103,7 +103,8 @@ potato	DM_RENDER_SCALE=0.25,DM_FRAMEGEN_SCALE=0.5,DM_PSO_WARM_ONLY=1,DM_NVN_ALIA
 # texture filtering at most 4x (L9.2: less GPU work a frame). An iPhone 17 Pro ran them at a steady 30 fps. A player build drops the last two from an env file, so they live here
 # A TV leaves the console mode alone: docked, an iPhone 17 Pro drew 1164x655 at render scale 0.45 against 864x486 handheld, and ran much slower
 # A first start is handheld at a steady 30 fps with no frame generation and render scale 0.5 (render_scale_default): what the iPhone 17 Pro this branch is for is played at
-ios_env	DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4 DM_TV_DOCKED=0 DM_OPMODE=0 DM_FRAME_MODE=1
+# DM_RT_RECOVER: in an L10.5 log the replay thread fell from 4.04 to 1.64 GHz with frames late, thermal state 0; a trial that brings no more clock ends after a second (not measured on a device yet)
+ios_env	DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4 DM_TV_DOCKED=0 DM_OPMODE=0 DM_FRAME_MODE=1 DM_RT_RECOVER=1
 # kid-with-sword-remake L8: with a mod on, the game reads no input for the first 660 presented frames (about 20-25 s from start; a "Getting ready" banner on iPhone). A mod's
 # piece of Link set up before about frame 600 is never drawn that session (the Goku mod, 23 launches: every setup at frame 589 or earlier invisible, at 680 or later drawn; the
 # game's reason not found), and a save cannot be loaded before the hold ends, so the setup lands after it. Without mods there is no hold. DM_MOD_INPUT_HOLD=<frames> overrides
