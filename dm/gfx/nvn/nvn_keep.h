@@ -21,6 +21,10 @@ static inline size_t nvn_keep_cut(const char *p, size_t n, long rows) {
     }
     return n;
 }
+// Whether a start prepares a whole list longer than the rows kept: when the disk has room for the archive of all of it, 36 GB counting what the archive holds already. Ocarina of Time's
+// took 10.6 GB with 44,346 pipelines on an iPhone 17 Pro and all its rows add some 6; the game's memory files take 8 more, and a disk that fills stops the game (DM_GUEST_FILE_MIN_FREE).
+// A choice of the whole list stays (was): the archive takes that room itself, and a shorter list would have the sweep remove what was built
+static inline int nvn_keep_whole(uint64_t disk_free, uint64_t archive, int was) { return was || (disk_free && disk_free + archive >= 36ull << 30); }
 // The memory headroom the load stops at, 0 when there is no room to load any: it spends 1.5 GB at most and leaves the game 5 GB
 static inline uint64_t nvn_keep_floor(uint64_t avail) {
     const uint64_t leave = 5ull << 30, spend = 3ull << 29;

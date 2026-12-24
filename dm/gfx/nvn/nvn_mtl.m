@@ -25665,6 +25665,17 @@ static void warm_keep(NSArray<NSString *> *paths) {
     MLOG("pipelines kept from the start: %ld rows of the prewarm lists (%ld more left to their first draw), %llu MB of memory headroom, %llu before (DM_PSO_KEEP)", lines, skipped,
          (unsigned long long)(warm_avail_bytes() >> 20), (unsigned long long)(avail >> 20));
 }
+// Whether this start prepares the whole prewarm lists (nvn_keep_whole), asked once a list is longer than the rows kept; the choice of all is noted in the archive's folder
+static int warm_whole_list(void) {
+    static int whole = -1; if (whole >= 0) return whole;
+    NSFileManager *fm = NSFileManager.defaultManager; NSString *mark = [g_arch_dir stringByAppendingPathComponent:@"whole_list.txt"];
+    uint64_t held = 0, room = [[fm attributesOfFileSystemForPath:g_arch_dir error:nil][NSFileSystemFreeSize] unsignedLongLongValue];
+    for (NSString *f in [fm contentsOfDirectoryAtPath:g_arch_dir error:nil]) held += [[fm attributesOfItemAtPath:[g_arch_dir stringByAppendingPathComponent:f] error:nil] fileSize];
+    int was = [fm fileExistsAtPath:mark]; whole = nvn_keep_whole(room, held, was);
+    if (whole && !was) [@"every row of the prewarm lists is prepared (nvn_mtl.m warm_whole_list)\n" writeToFile:mark atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    MLOG("pipeline prepare: %s (%.1f GB free on the disk, the archive holds %.1f)", whole ? "the whole prewarm lists" : "short of disk, only the first rows of the game's list (DM_PSO_KEEP)", room / 1073741824.0, held / 1073741824.0);
+    return whole;
+}
 static void warm_start(void) {
     if (g_warm_started++) return;
     const char *manifest_env = getenv("DM_PSO_MANIFEST");
@@ -25716,10 +25727,9 @@ static void warm_start(void) {
                 @autoreleasepool {
                     NSData *raw = pso_manifest_read_data(p);
                     if (!raw) { MLOG("[RED] cannot read prewarm list: %s", p.UTF8String); continue; }
-                    // DM_PSO_KEEP limits what a start prepares too: the game's list holds what players everywhere drew (Ocarina of Time: 92,873 rows, some 35,000 pipelines to compile
-                    // on a first start; L10.5's 13,874 rows took 30-60 minutes). The list is cut here, so its record in warm_keys.bin is that of the part prepared
+                    // Short of disk, a start prepares only the rows it keeps in memory (DM_PSO_KEEP; warm_whole_list). The list is cut here, so its record in warm_keys.bin is that of the part prepared
                     size_t part = pso_keep_rows() && !(user_path && [p isEqualToString:user_path]) ? nvn_keep_cut(raw.bytes, raw.length, pso_keep_rows()) : raw.length;
-                    if (part < raw.length) { raw = [raw subdataWithRange:NSMakeRange(0, part)]; list_cut = 1; MLOG("pipeline prepare: the first %ld rows of %s (DM_PSO_KEEP)", pso_keep_rows(), p.lastPathComponent.UTF8String); }
+                    if (part < raw.length && !warm_whole_list()) { raw = [raw subdataWithRange:NSMakeRange(0, part)]; list_cut = 1; }
                     uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
                     NSData *fhd = [NSData dataWithBytes:fh length:32];
                     if ([seen_fh containsObject:fhd]) continue;
