@@ -17,6 +17,8 @@ typedef struct {
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o);
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level);
+// Where the storage of the levels from `level` on starts in the first layer: a reader of only those levels needs [this, size). 0 (all of it) when the layout has no level offsets
+uint64_t nvn_tex_tail_offset(const nvn_texdesc *d, unsigned level);
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level);   // GOB columns level `level` is laid out with (its width in GOBs; padded to whole 64 KB tiles in a sparse texture's tiled levels, to the packaged width alignment in a packaged layout's)
 typedef struct { uint8_t bpb, bw, bh; } nvn_fmt_info;
 extern const nvn_fmt_info g_nvn_fmt_lut[256];

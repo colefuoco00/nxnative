@@ -38,6 +38,7 @@ int main(void) { @autoreleasepool {
     CHECK(image != nil, "compressed CPU texture uploaded");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "upload submission completed");
     unsigned skipped = mip_skip_px() ? mip_skip_levels() : 0;
+    CHECK(g_up_trimmed == (skipped ? nvn_tex_level_offset(&t.d, skipped) : 0), "the storage of the levels left out is not mapped for the upload");
     CHECK(image.width == (512u >> skipped) && image.height == (512u >> skipped), "requested dimensions");
     CHECK(image.mipmapLevelCount == 5 - skipped, "only the requested finest levels were removed");
     CHECK(first_colour(image, 0) == colours[skipped], "host mip zero contains the correct original mip");

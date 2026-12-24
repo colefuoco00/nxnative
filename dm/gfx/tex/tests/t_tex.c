@@ -298,6 +298,27 @@ int main(void) {
               (unsigned long long)nvn_tex_level_offset(&d, 1), (unsigned long long)L.size);
     }
 
+    // ---------- U upload tail (nvn_tex_tail_offset): the levels from l on decode alike with the storage before their tail overwritten, for every layout the upload trims ----------
+    for (int sw2 = 0; sw2 < 2; sw2++) {
+        static const struct { int target, fmt, flags; uint32_t w, h, depth, levels; } c[] = {
+            {1, 0x4D, 0, 512, 512, 1, 10}, {1, 0x42, 0, 1024, 512, 1, 11}, {1, 0x7E, 0, 768, 768, 1, 8}, {1, 0x8B, 0x20, 1024, 1024, 1, 8}, {4, 0x4D, 0, 512, 512, 3, 6}, {8, 0x50, 0, 512, 512, 6, 5}, {1, 0x4D, 0, 512, 512, 1, 2}};
+        for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) for (unsigned sk = 1; sk <= 3 && sk < c[k].levels; sk++) {
+            nvn_texdesc d = {c[k].target, c[k].fmt, c[k].flags, 0, c[k].w, c[k].h, c[k].depth, c[k].levels, 0, 0, (uint16_t)sw2};
+            nvn_texlayout L; nvn_tex_layout(&d, &L); uint64_t head = nvn_tex_tail_offset(&d, sk);
+            CHECK(head && head < L.size, "U case %u: no tail from level %u on", k, sk);
+            uint8_t *st = malloc(L.size), *cut = malloc(L.size); for (uint64_t i = 0; i < L.size; i++) st[i] = rnd();
+            memcpy(cut, st, L.size); for (uint64_t i = 0; i < head; i++) cut[i] ^= 0xFF;
+            int ok = 1;
+            for (unsigned l = sk; l < d.levels; l++) for (unsigned y = 0; y < L.layers; y++) {
+                uint32_t rb, rows, sl; dims(&d, l, &rb, &rows, &sl); size_t n = (size_t)rb * rows * sl; uint8_t *a = malloc(n), *b = malloc(n);
+                ok &= !nvn_deswizzle(&d, l, y, st, a, rb) && !nvn_deswizzle(&d, l, y, cut, b, rb) && !memcmp(a, b, n); free(a); free(b); }
+            CHECK(ok, "U case %u (GOB order %d): a level from %u on reads storage before its tail", k, sw2, sk);
+            if (!sw2 && sk == 2) printf("  U %ux%u format %#x, %u layers: without 2 levels the upload maps %llu of %llu KB\n", d.width, d.height, d.format, L.layers, (unsigned long long)(L.size - head) >> 10, (unsigned long long)L.size >> 10);
+            free(st); free(cut);
+        }
+        nvn_texdesc one = {1, 0x4D, 0, 0, 512, 512, 1, 1, 0, 0, 0}; CHECK(!nvn_tex_tail_offset(&one, 0) && !nvn_tex_tail_offset(&one, 1), "U all of a texture is kept when no level is left out");
+    }
+
     // ---------- P pick: every step-th block of every step-th block row (nvn_deswizzle_pick), against the level decoded whole, in both GOB orders ----------
     printf("P pick (every step-th block, against the whole level)\n");
     for (int sw2 = 0; sw2 < 2; sw2++) {

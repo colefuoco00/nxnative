@@ -1571,6 +1571,16 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pso_look_wait`: a non-compiling call during another thread's 200 ms lookup takes the base the lookup found and compiles nothing (fails without the fix: it returned nil at once); during a lookup that finds nothing, followed by a 2 s compile, it returns nil after the lookup, not after the compile; a non-compiling owner still marks a missing base.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate), the owner's play of 2026-11-14 on an iPhone 17 (builds with the prediction's background lookups: 2 fps in Hyrule Castle).
 
+### An area load read textures from the disk on the submit thread
+
+- **Symptom:** on an iPhone, frames of 80-410 ms for a second or more after an area change, with `new pipelines 0`. Some name tens to hundreds of first uploads at 0.3-1.6 ms each (`149 first, 76.8 MB / 240.4 ms`), others next to none, and all of them a `storage read` of 40-145 MB and 600-16,000 page-ins. The `pool stand-ins up to frame` line shows hundreds of milliseconds more than the line before.
+- **Cause:** two reads of guest memory that iOS had written out to the guest files (`DM_GUEST_FILE`) and dropped from RAM, both waited for on the submit thread. From an iPhone 17 Pro's log (kid-with-sword-remake L10.5, `DM_NVN_TEX_MIP_LEVELS=2`):
+  - An upload's source buffer covered the whole storage of its texture, and `file_wire_prep` wired all of it, the finest levels that `DM_NVN_TEX_MIP_SKIP` leaves out too: 15/16 of the bytes with two left out. The 23 long frames with over 5 ms of uploads paged in 1,278 MB for 382 MB uploaded, and their upload time followed the page-ins (correlation 0.86). In one area's 300 frames the wiring was 291 ms of about 380 ms of uploads.
+  - Pool stand-ins were limited to 512 a frame by count only. Out of RAM each waited for the disk: 5,197 of them took 924 ms after one area change, in frames of 78-256 ms.
+- **Fix:** general, in the host. The source buffer, and the read-ahead when the game makes the texture, start at the first level kept (`nvn_tex_tail_offset`, `mip_skip_head`, `mtl_tex_preread`; `DM_NVN_UPLOAD_TRIM=0`: as before). A frame's stand-ins also stop after 4 ms on iOS (`nvn_stand.h`, `DM_NVN_STANDIN_MS`), and the storage of those that wait is read ahead in the background (`stand_warm`). Until its turn such an entry holds the dummy, as one past the count did.
+- **Check:** `t_tex` (part U: the kept levels decode alike with the storage before them overwritten), `t_stand`, `make -C dm/gfx/tests check_t_texture_quality` (the storage left out is not mapped). The effect on a phone is not measured yet.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### A texture written while it is drawn read whole at every use
 
 - **Symptom:** frames of 30–150 ms as an area loads, with `new pipelines 0` and a long-frame line such as `texture uploads 31 first + 6 re-uploads, 235.0 MB / 23.7 ms`. With `DM_NVN_REUPLOADS=1` the same large texture is re-uploaded many times within a few frames, several times with the same `submission` number, each for a few written pages (`pages written since its upload: 7 of 2466`).

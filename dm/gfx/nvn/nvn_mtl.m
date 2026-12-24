@@ -520,6 +520,7 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
     char th[64]; commit_thread_name(th, sizeof th);
     MLOG("[RED] slow queue commit: %.1f ms at %s on thread %s%s (#%llu)", dt / 1e6, site, th, on_feedback_q() ? ", on the feedback queue" : "", (unsigned long long)k);
 }
+#include "nvn_stand.h"
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
@@ -8947,6 +8948,16 @@ static unsigned mip_skip(const tex_t *t, MTLTextureDescriptor *d) {
     if (!px || !fmt_compressed(t->d.format) || d.mipmapLevelCount < 2 || !mip_skip_target(t)) return 0;
     return MIN(d.width, d.height) >= px ? MIN(mip_skip_levels(), (unsigned)d.mipmapLevelCount - 1) : 0;
 }
+// The storage of those finest levels need not be mapped for the upload either. With the guest's memory in files (DM_GUEST_FILE) the source buffer's pages are wired from storage on the
+// submit thread (file_wire_prep), the left-out levels' too: 15/16 of a texture made without its two finest. An iPhone 17 Pro's log of Ocarina of Time (two levels left out): the 23 long
+// frames with over 5 ms of uploads paged in 1,278 MB for 382 MB uploaded, their upload time followed the page-ins (correlation 0.86), and of about 380 ms of uploads in an area's
+// 300 frames 291 ms were the wiring. So the source starts at the first level kept (DM_NVN_UPLOAD_TRIM=0: at the texture's start, as before)
+static int up_trim_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UPLOAD_TRIM"); v = !e || atoi(e) > 0; } return v; }
+static uint64_t g_up_trimmed;   // bytes of storage left out of the uploads' source buffers
+static uint64_t mip_skip_head(const tex_t *t, unsigned sk) {   // bytes at the start of t's storage that an upload without its sk finest levels does not read
+    uint64_t h = sk && up_trim_on() ? nvn_tex_tail_offset(&t->d, sk) : 0;
+    return h < t->L.size ? h : 0;
+}
 // How many finest levels the host texture m of t (or the texture a view of it is of) lacks: the levels by which its size falls short of the guest's
 static unsigned tex_mip_skipped(const tex_t *t, id<MTLTexture> m) {
     unsigned px = mip_skip_px();
@@ -8971,7 +8982,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (!d) return nil;
     unsigned sk = stamp ? mip_skip(t, d) : 0;   // the finest levels the host texture leaves out (mip_skip): the guest's level l + sk is its level l
     if (sk) { d.width = MAX(d.width >> sk, 1u); d.height = MAX(d.height >> sk, 1u); d.mipmapLevelCount -= sk; static uint64_t n; n++;
-        if (n <= 3 || !(n % 2000)) MLOG("DM_NVN_TEX_MIP_SKIP: %llu textures made without %u finest level(s) (ser=%llu %ux%u format %#x)", (unsigned long long)n, sk, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format); }
+        if (n <= 3 || !(n % 2000)) MLOG("DM_NVN_TEX_MIP_SKIP: %llu textures made without %u finest level(s) (ser=%llu %ux%u format %#x); %.0f MB of their storage not mapped for it", (unsigned long long)n, sk, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, g_up_trimmed / 1048576.0); }
     d.usage |= keep & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
     int rb_shift = rb_packed_shift(t->d.format);   // the RGB565 family is repacked into Metal's order on the CPU (rb_packed_shift)
     int rgb3 = rgb3_comp_bytes(t->d.format);       // 3-component formats are widened to 4 components on the CPU (rgb3_expand_rows)
@@ -9012,8 +9023,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     g_bp_up_bytes += total;
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
+    // Its buffer starts at the first level read (mip_skip_head). mo is where the texture's start would be in it: below zero then, and the kernel's 64-bit sum with a level's offset comes out in the buffer
+    uint64_t head = mip_skip_head(t, sk);
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)
-    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
+    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem + head, t->L.size - head, &mo, 1); src_batch = g_up_seq; if (upsrc) { mb = (__bridge void *)upsrc; mo -= head; g_up_trimmed += head; } }
     // Deswizzle a sparse pool's texture directly through its GPU page table. DM_NVN_ZBLOCK takes the CPU path to count blocks there.
     uint64_t *spt = NULL, spn = 0;
     t_tex_upload_lookup = 1;
@@ -9062,7 +9075,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         // up_alloc may have flushed the batch that held the first source buffer: only then the new batch needs one of its own. Made for every texture, each staged upload from a large pool
         // put its storage twice into the residency set (Switch Sports Resort's first court frame: 855 textures, 1.8 GB of source buffers for 908 MB of storage; t_upload_src)
         if (upsrc && g_up_seq != src_batch) {
-            upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 0);
+            upsrc = up_big_src((uint64_t)t->mem + head, t->L.size - head, &mo, 0);
+            if (upsrc) mo -= head;
             mb = (__bridge void *)upsrc;   // if the new buffer was refused, fall back to the CPU instead of using the old batch's address
         }
         size_t off = 0; int enc_ok = g_up_ce != nil && mb != NULL, nb0 = g_nup_blits;
@@ -12692,6 +12706,13 @@ void mtl_preread(const void *mem, uint64_t size) {
         if (madvise((void *)a, b - a, MADV_WILLNEED)) atomic_fetch_add(&g_preread_fail, 1);
         atomic_fetch_add(&g_preread_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
     });
+}
+// A texture's range, without the finest levels its upload will leave out (mip_skip_head): the storage's time goes to what the GPU reads
+void mtl_tex_preread(const tex_t *t) {
+    unsigned px = t->mem ? mip_skip_px() : 0, sk = 0;
+    if (px && fmt_compressed(t->d.format) && t->d.levels > 1 && mip_skip_target(t) && MIN(t->d.width, t->d.height) >= px) sk = MIN(mip_skip_levels(), t->d.levels - 1);
+    uint64_t head = mip_skip_head(t, sk);
+    mtl_preread((const uint8_t *)t->mem + head, t->L.size - head);
 }
 static void preread_report(unsigned long long frame) {
     if (atomic_load(&g_trickle_n)) MLOG("[trickle] up to frame %llu: %llu pools, %.0f MB put into the residency set ahead of the raw memory table", frame, (unsigned long long)atomic_load(&g_trickle_n), atomic_load(&g_trickle_bytes) / 1048576.0);
@@ -26013,7 +26034,14 @@ static int pool_ds_read(const tex_t *t) {
 // the game registers about 7 a frame, 6 us each on an M4 Pro, and about 6,000 are held at a time, in 16 MB of heaps. DM_NVN_POOL_STANDIN=0: the dummy, as before
 enum { STAND_LEVEL = 1024, STAND_PICK = 4096, STAND_LAYERS = 8, STAND_HEAP = 4u << 20, STAND_HEAPS = 32, STAND_FRAME = 512 };
 static __strong id<MTLHeap> g_stand_heap[STAND_HEAPS]; static int g_nstand_heap, g_stand_heap_at;
-static uint32_t g_stand_todo[POOL_SEEN_WORDS]; static unsigned g_stand_todo_n, g_stand_frame_n; static uint64_t g_stand_frame = ~0ull;
+static uint32_t g_stand_todo[POOL_SEEN_WORDS]; static unsigned g_stand_todo_n; static nvn_stand_share g_stand_share = {.frame = ~0ull};
+// DM_NVN_STANDIN_MS: the time a frame's stand-ins may take (nvn_stand.h): 4 ms on iOS, no limit (0) on the Mac, whose guest memory is not dropped from RAM
+static uint64_t stand_max_ns(void) {
+    static uint64_t v = UINT64_MAX;
+    if (v == UINT64_MAX) { const char *e = getenv("DM_NVN_STANDIN_MS"); double ms = e && *e ? atof(e) : TARGET_OS_IPHONE ? 4 : 0; v = ms > 0 && ms < 1000 ? (uint64_t)(ms * 1e6) : 0; }
+    return v;
+}
+static int stand_room(uint64_t f) { return nvn_stand_room(&g_stand_share, f, STAND_FRAME, stand_max_ns()); }
 static uint64_t g_stand_made, g_stand_picked, g_stand_full, g_stand_ns, g_first_stand, g_first_dummy, g_first_dummy_big, g_first_stale;   // first reads of a texture not made: those that found a stand-in, the dummy (and of 256 KB or more), a stand-in whose levels the game has written since
 static int stand_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_POOL_STANDIN"); v = !(e && !strcmp(e, "0")); } return v; }
 static id<MTLTexture> stand_alloc(MTLTextureDescriptor *d) {
@@ -26097,8 +26125,32 @@ static int stand_fill(const tex_t *t, const stand_shape *s, unsigned s0, unsigne
 static int pool_first_log(void) { static int v = -1; if (v < 0) v = getenv("DM_NVN_POOL_FIRST") != NULL; return v; }
 static int stand_make_(int id_);
 static int stand_make(int id_) {   // Caller holds g_rmu
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int made = stand_make_(id_); g_stand_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int made = stand_make_(id_); uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    g_stand_ns += dt; g_stand_share.ns += dt;
     return made;
+}
+// The storage a waiting stand-in will be read from, read ahead in the background so that its turn finds it in RAM: advice only (mtl_preread), and in batches, a queue block for up to
+// NVN_WARM_N ranges. Not for a sparse pool's (its pages are behind a page table), nor with the read-ahead off. Caller holds g_rmu
+static nvn_warm g_stand_warm; static uint64_t g_stand_warm_n, g_stand_warm_bytes;
+static void stand_warm_flush(void) {
+    int n = g_stand_warm.n; if (!n) return;
+    g_stand_warm.n = 0;
+    nvn_warm_range *r = malloc((size_t)n * sizeof *r); if (!r) return;
+    memcpy(r, g_stand_warm.r, (size_t)n * sizeof *r);
+    for (int i = 0; i < n; i++) g_stand_warm_bytes += r[i].b - r[i].a;
+    g_stand_warm_n += (unsigned)n;
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.standwarm", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    dispatch_async(q, ^{ for (int i = 0; i < n; i++) (void)madvise((void *)r[i].a, r[i].b - r[i].a, MADV_WILLNEED); free(r); });
+}
+static void stand_warm(const treg_t *r) {
+    const tex_t *t = &r->t; unsigned s0, ns; MTLTextureType tt; stand_shape sh;
+    if (!stand_max_ns() || !dm_guest_file_active() || !preread_on() || !t->mem || (t->pool && nvn_sparse_pool(t->pool)) || !stand_layers(r, &s0, &ns, &tt) || !stand_shape_of(t, &sh)) return;
+    uint64_t l0 = nvn_tex_level_offset(&t->d, sh.l0);
+    for (unsigned y = s0; y < s0 + ns; y++) {
+        uint64_t lo = (uint64_t)y * t->L.layer_size + l0, hi = MIN((uint64_t)(y + 1) * t->L.layer_size, t->L.size);
+        if (hi > lo && nvn_warm_add(&g_stand_warm, (uintptr_t)t->mem + lo, hi - lo, (uintptr_t)getpagesize(), PREREAD_MAX)) stand_warm_flush();
+    }
 }
 static int stand_make_(int id_) {
     treg_t *r = &g_treg[id_]; const tex_t *t = &r->t;
@@ -26138,9 +26190,8 @@ static int stand_make_(int id_) {
 static uint64_t pool_stand(int id_, int dtt) {
     treg_t *r = &g_treg[id_];
     if (!r->stand && !r->stand_no && g_walk_over && stand_on()) {
-        uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
-        if (g_stand_frame_n < STAND_FRAME) g_stand_frame_n += (unsigned)stand_make(id_);
-        else if (id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) { g_stand_todo[id_ >> 5] |= 1u << (id_ & 31); g_stand_todo_n++; }
+        if (stand_room(atomic_load(&g_cur_frame))) g_stand_share.n += (unsigned)stand_make(id_);
+        else if (id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) { g_stand_todo[id_ >> 5] |= 1u << (id_ & 31); g_stand_todo_n++; stand_warm(r); }
     }
     return r->stand && r->stand_tt1 - 1 == dtt ? r->stand_rid : 0;
 }
@@ -26176,17 +26227,17 @@ static inline void pool_snap_set(pool_snap *q, uint32_t at, uint64_t val, uint32
 }
 // The stand-ins that waited (pool_stand), into the tables via copy-on-write where the entry is still the dummy. Once a submission; caller holds g_rmu
 static void pool_stand_scan(uint32_t *forked) {
-    uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
+    uint64_t f = atomic_load(&g_cur_frame);
     unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
-    for (unsigned i = 0; i < words && g_stand_todo_n && g_stand_frame_n < STAND_FRAME; i++)
-        for (uint32_t bits = g_stand_todo[i]; bits && g_stand_frame_n < STAND_FRAME; bits &= bits - 1) {
+    for (unsigned i = 0; i < words && g_stand_todo_n && stand_room(f); i++)
+        for (uint32_t bits = g_stand_todo[i]; bits && stand_room(f); bits &= bits - 1) {
             int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
             g_stand_todo[i] &= ~(1u << b); g_stand_todo_n--;   // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
             if (id_ < 0 || id_ >= g_ntreg) continue;
             treg_t *r = &g_treg[id_];
             if (!r->ok || r->gone || r->view || r->stand || r->stand_no || !tex_storage_live(&r->t) || pool_unwritten_target(&r->t) || tex_already_made(&r->t)) continue;
             if (!stand_make(id_)) continue;
-            g_stand_frame_n++;
+            g_stand_share.n++;
             for (int k = 0; k < POOL_SNAPS; k++) { pool_snap *q = &g_psnap[k]; int at = id_ - q->base;
                 if (!q->buf || q->samp || at < 0 || (uint32_t)at >= *(uint32_t *)q->buf.contents || q->dtt != r->stand_tt1 - 1) continue;
                 if (q->dtt == MTLTextureTypeTextureBuffer) continue;
@@ -26214,12 +26265,13 @@ static void pool_seen_scan(void) {
     g_seen_sub = g_sub_serial;
     uint32_t forked = 0;
     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
+    stand_warm_flush();
     if (g_stand_todo_n) pool_stand_scan(&forked);
     { static uint64_t at, was; uint64_t now = g_stand_made + g_first_stand + g_first_dummy;   // the totals, every 300 frames in which they changed
       if (f >= at + 300 && now != was) { at = f; was = now;
-          MLOG("pool stand-ins up to frame %llu: %llu made in %.1f ms (%llu of them a level cut down, %llu in a sparse pool; %llu of a sparse pool not made: a page unmapped), %llu gave way to their texture, %llu held now in %d heaps of %u MB (%llu not made: the heaps were full), %u waiting; first reads of a texture not made found a stand-in %llu times%s and the dummy %llu times (%llu of them textures of 256 KB or more)",
+          MLOG("pool stand-ins up to frame %llu: %llu made in %.1f ms (%llu of them a level cut down, %llu in a sparse pool; %llu of a sparse pool not made: a page unmapped), %llu gave way to their texture, %llu held now in %d heaps of %u MB (%llu not made: the heaps were full), %u waiting; first reads of a texture not made found a stand-in %llu times%s and the dummy %llu times (%llu of them textures of 256 KB or more); for those that waited %llu ranges, %.0f MB read ahead",
                (unsigned long long)f, (unsigned long long)g_stand_made, g_stand_ns / 1e6, (unsigned long long)g_stand_picked, (unsigned long long)g_stand_sparse, (unsigned long long)g_stand_sparse_unmapped, (unsigned long long)g_stand_done, (unsigned long long)g_stand_live, g_nstand_heap, (unsigned)(STAND_HEAP >> 20), (unsigned long long)g_stand_full, g_stand_todo_n, (unsigned long long)g_first_stand,
-               g_first_stale ? [NSString stringWithFormat:@" (%llu written since the stand-in was made)", (unsigned long long)g_first_stale].UTF8String : "", (unsigned long long)g_first_dummy, (unsigned long long)g_first_dummy_big); } }
+               g_first_stale ? [NSString stringWithFormat:@" (%llu written since the stand-in was made)", (unsigned long long)g_first_stale].UTF8String : "", (unsigned long long)g_first_dummy, (unsigned long long)g_first_dummy_big, (unsigned long long)g_stand_warm_n, g_stand_warm_bytes / 1048576.0); } }
     const uint32_t *w = (const uint32_t *)g_seen_buf.contents; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
     unsigned words64 = (words + 1u) >> 1;
     int touch_ghost = own_ghost_any();

@@ -231,6 +231,14 @@ uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
     return level_offset(d, level, dpl, w, h, z, L.tileH, L.tileD, t);
 }
 
+uint64_t nvn_tex_tail_offset(const nvn_texdesc *d, unsigned level) {
+    unsigned levels = d->levels ? d->levels : 1;
+    if (!level || level >= levels) return 0;
+    uint64_t lo = UINT64_MAX;
+    for (unsigned l = level; l < levels; l++) { uint64_t o = nvn_tex_level_offset(d, l); if (o < lo) lo = o; }
+    return lo;
+}
+
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z, g = 0;

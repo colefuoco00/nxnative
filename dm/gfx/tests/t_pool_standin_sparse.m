@@ -85,7 +85,7 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(9, U, NULL); atomic_store(&g_cur_frame, 200);
     e = entry(9, &dummy);
     CHECK("a sparse texture whose small levels are unmapped holds the dummy, no stand-in", e == dummy && !g_treg[9].stand && g_stand_sparse_unmapped > un0);
-    CHECK("it waits for a mapping, charged nothing of the frame's stand-in budget", g_treg[9].stand_no == STAND_WAIT && g_stand_frame == 200 && g_stand_frame_n == 0);
+    CHECK("it waits for a mapping, charged nothing of the frame's stand-in budget", g_treg[9].stand_no == STAND_WAIT && g_stand_share.frame == 200 && g_stand_share.n == 0);
     un0 = g_stand_sparse_unmapped;
     atomic_store(&g_cur_frame, 201); e = entry(9, &dummy);   // another walk with no mapping: not looked at
     CHECK("a walk with no mapping does not look at it again", e == dummy && g_stand_sparse_unmapped == un0 && g_treg[9].stand_no == STAND_WAIT);

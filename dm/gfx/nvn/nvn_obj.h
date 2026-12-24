@@ -369,6 +369,7 @@ int mtl_link_stalled(void);   // the display link is silent (background, occlude
 int mtl_snap_on(void); uint64_t mtl_snap_acquire_wait(void); int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns); int mtl_snap_acquire_ready(void); int mtl_present_screen_ready(void);   // present snapshots (DM_PRESENT_SNAP): on, acquire's wait for ring capacity (returns ns spent pacing / 0 on timeout), and non-blocking readiness checks
    // Actual presentation time (seconds) of the n-th present (counted from 1); 0 = not ready, −1 = dropped
 // Texture release (at Finalize)
+void mtl_tex_preread(const tex_t *t);   // its storage read ahead in the background, without the levels its upload leaves out (DM_NVN_PREREAD, DM_NVN_TEX_MIP_SKIP)
 void mtl_tex_init(const tex_t *t);      // TextureInitialize: the serial belongs to a live texture object until mtl_tex_release
 int mtl_tex_init_gl(tex_t *t, uint32_t name);
 int mtl_tex_release(tex_t *t);         // → 0 when the texture lives on (a copy's Finalize: the object it was initialized in still holds it), else 1
