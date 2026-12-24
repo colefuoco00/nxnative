@@ -123,13 +123,19 @@ jobs:
                       failed = 1
           sys.exit(failed)
           PY
-      - name: Pipeline tests on the runner's GPU (they check nothing without Metal 4)
+      - name: Pipeline tests (compiled; run only where the runner has Metal 4)
         if: ${{ !cancelled() }}
         run: |
           make -C dm/gfx/tests GAME="$GAME" -j3 CCACHE=ccache DEBUG= t_pso_look_ready t_pso_look_wait t_pso_bg_look t_pso_warm t_shmap_warm
           cd dm/gfx/tests; bad=0
           for t in t_pso_look_ready t_pso_look_wait t_pso_bg_look t_pso_warm t_shmap_warm; do
-            if ./$t > $t.log 2>&1; then r=passed; else r="FAILED ($?)"; bad=1; fi
+            if ./$t > $t.log 2>&1; then r=passed
+            else
+              rc=$?
+              # GitHub's virtual Macs have no Metal 4: the host refuses to start there (134, its own message as the last line). The test is then compiled, not run; any other end fails
+              if [ $rc = 134 ] && tail -1 $t.log | grep -q "FATAL the Metal device .* has no Metal 4"; then r="compiled, NOT RUN (this runner has no Metal 4)"
+              else r="FAILED ($rc)"; bad=1; fi
+            fi
             grep -E "FAIL" $t.log | head -5 | while read -r l; do echo "::error title=$t::$l"; done || true
             echo "::notice title=$t::$r: $(tail -1 $t.log)"; tail -40 $t.log
           done
