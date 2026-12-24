@@ -3,9 +3,7 @@
 name: smooth-macos26
 
 on:
-  push:
-    branches: [smooth]
-  workflow_dispatch:
+  workflow_dispatch:   # by hand only: GitHub calls a run failed, and mails so, when any attempt found no runner, even if every job passed in a later one
 
 permissions:
   contents: read
