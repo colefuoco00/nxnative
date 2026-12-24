@@ -570,6 +570,7 @@ static NSString *compile_only_manifest(NSString *dir) {
     return manifest;
 }
 
+static uint64_t keep_avail(void) { return 8ull << 30; }
 static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch) {
     setenv("DM_PSO_ARCHIVE", arch.UTF8String, 1);
     setenv("DM_PSO_PREPARE", "1", 1);
@@ -667,6 +668,18 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         EXPECT("warm compile-only: arch_sweep unlinked stale prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:stale_stamp]);
         for (NSString *lf in live)
             EXPECT("warm compile-only: arch_sweep preserved live file", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:lf]]);
+    } else if (!strcmp(mode, "--compile-only-keep")) {
+        // DM_PSO_KEEP: after the compile-only pass the lists' pipelines are loaded from the archive and kept, with nothing compiled
+        setenv("DM_PSO_KEEP", "100", 1); g_warm_avail_fn = keep_avail;
+        warm_start();
+        EXPECT("keep: compile-only still ran and compiled nothing", 1, atomic_load(&g_warm_compile_only) && atomic_load(&g_warm_compiled) == 0);
+        warm_claim();
+        EXPECT("keep: every render row is a pipeline in memory", 3, g_pso.n);
+        EXPECT("keep: so are the compute and the mesh rows", 1, g_cps.n >= 1 && g_pso_mtk.n == 2);
+        EXPECT("keep: no base was compiled for them", 0, g_pb_built);
+        EXPECT("keep: they come from the archive, so the rotation may retire them", 1, g_pso_evict.n == 2 && g_cps_evict.n >= 1);
+        EXPECT("keep: no row was left out", 0, atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop));
+        g_warm_avail_fn = NULL;
     } else if (!strcmp(mode, "--compile-only-lowuse")) {
         // Low-use compaction via compact_low.tsv (#4216): warm_keys.bin must fall back for manifests referencing a listed
         // file, recapture its live entries into a new file, unlink the old file and compact_low.tsv, and leave warm_keys.bin ready.
@@ -1036,7 +1049,7 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
     char arch_tmpl[] = "/tmp/t_pso_warm_arch.XXXXXX";
     if (!mkdtemp(arch_tmpl)) { EXPECT("compile-only archive dir", 1, 0); return; }
     NSString *arch = @(arch_tmpl);
-    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-lowuse", @"--compile-only-lowuse-after", @"--compile-only-compact", @"--compile-only-miss"]) {
+    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-keep", @"--compile-only-lowuse", @"--compile-only-lowuse-after", @"--compile-only-compact", @"--compile-only-miss"]) {
         NSTask *t = [NSTask new];
         t.executableURL = [NSURL fileURLWithPath:@(self_path)];
         t.arguments = @[mode, dir, arch];

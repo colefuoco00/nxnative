@@ -1,0 +1,24 @@
+// DM_PSO_KEEP's limits (nvn_keep.h): how many prewarmed pipelines are loaded, at which headroom the load stops, and when the rotation leaves them alone. No Metal
+#include "../nvn/nvn_keep.h"
+#include <stdio.h>
+static int n, bad;
+#define CHECK(c, what) do { n++; if (!(c)) { bad++; printf("FAIL: %s\n", what); } } while (0)
+int main(void) {
+    const uint64_t G = 1ull << 30;
+    CHECK(nvn_keep_rows(NULL, 1) == 14000 && nvn_keep_rows("", 1) == 14000, "iOS loads 14,000 rows by default");
+    CHECK(nvn_keep_rows(NULL, 0) == 0, "the Mac loads none by default");
+    CHECK(nvn_keep_rows("0", 1) == 0, "0 turns it off");
+    CHECK(nvn_keep_rows("500", 0) == 500, "a number is taken on the Mac too");
+    CHECK(nvn_keep_rows("-3", 1) == 14000 && nvn_keep_rows("12x", 1) == 14000 && nvn_keep_rows("99999999999999999999999", 1) == 14000, "anything else is the default");
+    CHECK(nvn_keep_floor(0) == 0 && nvn_keep_floor(3 * G) == 0 && nvn_keep_floor(5 * G) == 0, "no room: nothing is loaded");
+    CHECK(nvn_keep_floor(6 * G) == 5 * G, "5 GB are left when there is less than 6.5");
+    CHECK(nvn_keep_floor(8 * G) == 8 * G - 3 * G / 2, "1.5 GB at most are spent");
+    CHECK(nvn_keep_floor(13 * G / 2) == 5 * G, "both limits meet at 6.5 GB");
+    for (uint64_t a = 5 * G + 1; a < 20 * G; a += G / 7) CHECK(nvn_keep_floor(a) >= 5 * G && nvn_keep_floor(a) < a, "the floor is under the headroom and leaves 5 GB");
+    CHECK(nvn_keep_hold(14000, 0, 4 * G) && nvn_keep_hold(14000, 0, 2 * G), "with headroom the pipelines stay");
+    CHECK(!nvn_keep_hold(14000, 0, 2 * G - 1), "short of memory the rotation runs");
+    CHECK(!nvn_keep_hold(0, 0, 9 * G), "with nothing loaded at start the rotation runs");
+    CHECK(!nvn_keep_hold(14000, 1, 9 * G), "DM_PSO_CACHE_CAP set by hand holds");
+    printf("t_keep: %d checks, %d failed\n", n, bad);
+    return bad != 0;
+}

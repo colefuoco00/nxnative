@@ -521,6 +521,7 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
     MLOG("[RED] slow queue commit: %.1f ms at %s on thread %s%s (#%llu)", dt / 1e6, site, th, on_feedback_q() ? ", on the feedback queue" : "", (unsigned long long)k);
 }
 #include "nvn_stand.h"
+#include "nvn_keep.h"
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
@@ -8775,7 +8776,8 @@ static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, id<MTLTexture>
 uint64_t mtl_upload_ns_take(void) { return atomic_exchange(&g_upload_ns, 0); }
 uint64_t mtl_upload_gpu_ns_take(void) { return atomic_exchange(&g_upload_gpu_ns, 0); }
 void mtl_create_stats(uint64_t *lib, uint64_t *pso) { *lib = g_bp_lib_n; *pso = g_bp_pso_n; }
-void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { *lib_ns = g_bp_lib_ns; *pso_ns = g_bp_pso_ns; }   // Cumulative time spent synchronously creating shader libraries / pipelines on the spot (the long-frame log takes the per-frame difference)
+static _Atomic uint64_t g_hy_ns;   // the draws' time finding a stand-in or a pipeline still being made (pso_get_)
+void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { *lib_ns = g_bp_lib_ns; *pso_ns = g_bp_pso_ns + g_hy_ns; }   // Cumulative time spent synchronously creating shader libraries / pipelines on the spot (the long-frame log takes the per-frame difference)
 uint64_t mtl_upload_bytes(void) { return g_bp_up_bytes; }   // Cumulative texture upload bytes
 // Diagnostic DM_NVN_ZBLOCK=1: all-zero 16-byte blocks of each ASTC texture uploaded on the CPU, per level (an all-zero ASTC block decodes as the error colour, magenta). tex_mtl_ logs
 // a texture whose bound levels hold any (zb_report), with each level's zero blocks, its total and whether all its pages are mapped (sparse pools)
@@ -22992,6 +22994,46 @@ static void hy_base_kick(MTLRenderPipelineDescriptor *d, uint64_t off) {
     int fresh = ![g_hy_kick_set containsObject:kd]; if (fresh) [g_hy_kick_set addObject:kd]; os_unfair_lock_unlock(&g_hy_lock);
     if (fresh) { g_hy_kicked++; dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { NSError *be = nil; (void)pso_build(d, off, &be); } }); }
 }
+// What is left of the frame's wait for pipelines made in the background (DM_PSO_NOWAIT_MS), all draws together (submit thread)
+static int pso_nowait_on(void); static double nw_budget_ms(void);
+static uint64_t g_nw_frame = UINT64_MAX, g_nw_spent;
+static uint64_t nw_left_ns(void) {
+    uint64_t f = atomic_load(&g_cur_frame), budget = (uint64_t)(nw_budget_ms() * 1e6);
+    if (f != g_nw_frame) { g_nw_frame = f; g_nw_spent = 0; }
+    return g_nw_spent < budget ? budget - g_nw_spent : 0;
+}
+// With DM_PSO_NOWAIT, whether a compile 0 call for d's base returns at once: the base is made or known missing, or its archive lookup, run on a worker, ends within what is left of the
+// frame's wait. 0: it still runs, the draw does without it and asks again at its next frame. The lookup reads the pipeline from the disk: made here, or waited for without a limit while
+// a prediction's worker made it, it held the submit thread 90 ms for two pipelines on an iPhone 17 Pro (Ocarina of Time), in no count of the long-frame line. Submit thread
+static NSMutableDictionary<NSData *, dispatch_group_t> *g_look_run;   // by base key, the lookups handed over and not seen to end yet
+static _Atomic uint64_t g_look_late;   // draws whose lookup had not ended
+static dispatch_queue_t look_queue(void) {   // four at once: they wait for the disk more than they compute
+    static dispatch_queue_t q[4]; static unsigned rr; static dispatch_once_t once;
+    dispatch_once(&once, ^{ for (int i = 0; i < 4; i++) q[i] = dispatch_queue_create("dm.nvn.pso-look-draw", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return q[rr++ % 4];
+}
+static int pso_look_ready(MTLRenderPipelineDescriptor *d, uint64_t off) {
+    if (!d || !pso_nowait_on()) return 1;
+    pso4_init();
+    if (!g_comp4 || [d.label isEqualToString:PSO_FACE] || ([d.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(d)) || !pso_desc_formats_valid(d, NULL, NULL)) return 1;   // no lookup (pso_build_ex_a)
+    pbase_key bk; pbase_key_of(d, off, &bk);
+    os_unfair_lock_lock(&g_pbase_lock);
+    int known = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk) != NULL || nvn_hm_get(&g_pbase_miss, &bk) != NULL;
+    os_unfair_lock_unlock(&g_pbase_lock);
+    if (known && !g_look_run.count) return 1;
+    NSData *kd = [NSData dataWithBytes:&bk length:sizeof bk];
+    if (known) { [g_look_run removeObjectForKey:kd]; return 1; }
+    if (!g_look_run) g_look_run = [NSMutableDictionary dictionary];
+    dispatch_group_t g = g_look_run[kd];
+    if (!g) {
+        g = g_look_run[kd] = dispatch_group_create();
+        dispatch_group_async(g, look_queue(), ^{ @autoreleasepool { NSError *e = nil; (void)pso_build_ex(d, off, &e, 0); } });
+    }
+    uint64_t t0 = bp_now(); long late = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nw_left_ns()));
+    g_nw_spent += bp_now() - t0;
+    if (late) { g_look_late++; return 0; }
+    [g_look_run removeObjectForKey:kd]; return 1;
+}
 static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvShader *fs) {
     __unsafe_unretained id<MTLRenderPipelineState> h = (__bridge id<MTLRenderPipelineState>)pso_gen_get(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k);
     if (h) return h;
@@ -22999,6 +23041,7 @@ static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvS
     if (!d) return nil;
     NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB) | (k->gmem_wide ? FN_OFF_GMEM_WIDE : 0u);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off and dm_sb_fits true for the common fast path
     int arch = 0;
+    if (!pso_look_ready(d, off)) return nil;
     id<MTLRenderPipelineState> ps = pso_build_ex_a(d, off, &e, 0, &arch);
     if (!ps) { hy_base_kick(d, off); g_hy_none++; return nil; }
     g_hy_made++; pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k, ps, arch);
@@ -23052,7 +23095,9 @@ void mtl_pso_line(char *o, size_t n) {
              (unsigned long long)d[8], d[9] / 1e6, (unsigned long long)d[12], (unsigned long long)d[13], (unsigned long long)d[17], (unsigned long long)d[14], (unsigned long long)d[15], (unsigned long long)d[16], (unsigned long long)(v[14] - v[15] - v[16]),
              (unsigned long long)d[19], (unsigned long long)d[20], d[21] / 1e6);
     memcpy(p, v, sizeof p);
-    static uint64_t pn[5], pns[5]; size_t o2 = strlen(o);
+    static uint64_t pn[5], pns[5], plate; size_t o2 = strlen(o); uint64_t late = g_look_late;
+    if (late > plate) o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, "; draws skipped while their archive lookup ran %llu", (unsigned long long)(late - plate));
+    plate = late;
     o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, "; draws that waited:");
     for (int i = 0; i < 5; i++) if (g_pw_n[i] > pn[i]) o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, " %s %llu / %.1f ms,", g_pw_why[i], (unsigned long long)(g_pw_n[i] - pn[i]), (g_pw_ns[i] - pns[i]) / 1e6);
     memcpy(pn, g_pw_n, sizeof pn); memcpy(pns, g_pw_ns, sizeof pns);
@@ -23506,11 +23551,10 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at 
     return q;
 }
 static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, int *fresh) {
-    static dispatch_semaphore_t sem; static dispatch_once_t once; static uint64_t frame = UINT64_MAX, spent_ns;
+    static dispatch_semaphore_t sem; static dispatch_once_t once;
     dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
         sem = dispatch_semaphore_create(pc); g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; *fresh = 0;
-    uint64_t f = atomic_load(&g_cur_frame); if (f != frame) { frame = f; spent_ns = 0; }
     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
     if (!v) {
         g_nw[kd] = NSNull.null; *fresh = 1;
@@ -23523,14 +23567,14 @@ static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvS
         });
         v = NSNull.null;
     }
-    uint64_t budget = (uint64_t)(nw_budget_ms() * 1e6);
-    if (v == NSNull.null && spent_ns < budget) {   // wait for it within what is left of this frame's budget
-        uint64_t t0 = bp_now(), until = t0 + (budget - spent_ns);
+    uint64_t left = nw_left_ns();
+    if (v == NSNull.null && left) {   // wait for it within what is left of this frame's budget
+        uint64_t t0 = bp_now(), until = t0 + left;
         struct timeval tv; gettimeofday(&tv, NULL);
-        uint64_t wall = (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_usec * 1000ull + (budget - spent_ns);
+        uint64_t wall = (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_usec * 1000ull + left;
         struct timespec ts = {(time_t)(wall / 1000000000ull), (long)(wall % 1000000000ull)};
         while ((v = g_nw[kd]) == NSNull.null && bp_now() < until) if (pthread_cond_timedwait(&g_nw_cv, &g_nw_mu, &ts)) break;
-        v = g_nw[kd]; spent_ns += bp_now() - t0;
+        v = g_nw[kd]; g_nw_spent += bp_now() - t0;
     }
     if (v && v != NSNull.null) [g_nw removeObjectForKey:kd];   // built (the draw puts it in g_pso), or failed (its draw builds it and reports the failure)
     pthread_mutex_unlock(&g_nw_mu);
@@ -23578,21 +23622,24 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
         int st = pso_pend_try_a(&k, &ps, &archived);
         if (st == 2) took = 1;   // built in the background (nil: it failed, and is built again below for its message)
         else {
-            int known_miss = st == 0 && arch_miss_known(&k);
+            int known_miss = st == 0 && arch_miss_known(&k), looking = 0;   // looking: its base's archive lookup still runs (pso_look_ready), so whether it needs a compile is not known
             if (st == 0 && !known_miss) {
-                ps = pso_build_ex_a(pso_desc(&k, vs, fs, nil, 0), pso_off(&k, fs, 0), &e, 0, &archived);   // its base made or archived: no compile
+                MTLRenderPipelineDescriptor *own = pso_desc(&k, vs, fs, nil, 0); uint64_t oo = pso_off(&k, fs, 0);
+                looking = !pso_look_ready(own, oo);
+                if (!looking) ps = pso_build_ex_a(own, oo, &e, 0, &archived);   // its base made or archived: no compile
                 if (ps) fast = 1;
             }
             if (!ps) {
                 // Demand first (main's order): the draw's own pipeline is queued before the prediction admits speculative builds; with a stand-in nothing waits for it
                 __unsafe_unretained id<MTLRenderPipelineState> h = hybrid_get(&k, vs, fs);
                 if (h) {
-                    if (st == 0) { if (!known_miss) arch_miss_note(&k); pso_pend_demand(&k, vs, fs); }
+                    if (st == 0 && !looking) { if (!known_miss) arch_miss_note(&k); pso_pend_demand(&k, vs, fs); }
                     demand_record(&k, vs, fs);
                     g_pso_pull = 1; g_hy_ns += bp_now() - bt;
-                    if (pso_predict_due(st == 0)) { uint64_t t0 = bp_now(); pso_predict_rest(); g_bp_pso_ns += bp_now() - t0; }
+                    if (pso_predict_due(st == 0 && !looking)) { uint64_t t0 = bp_now(); pso_predict_rest(); g_bp_pso_ns += bp_now() - t0; }
                     return (__bridge void *)h;
                 }
+                if (looking) { g_hy_ns += bp_now() - bt; return nil; }   // skipped until its lookup ends, as a draw whose pipeline is being built below
                 // kid-with-sword-remake L5: no stand-in either (the pair's pulling base is not made yet, or the vertex shader has none): the draw's pipeline is built in the
                 // background and the draw is skipped until it is there, as a task / mesh draw is (DM_MESH_ASYNC). Before, the draw waited for the compile on the submit thread:
                 // an iPhone 18 Pro in its serious thermal state compiled a base in 0.3-1.0 s (log 36: 19 in 15.7 s), and frames of 361, 570, 982 and 472 ms were such waits
@@ -23663,6 +23710,7 @@ static uint64_t warm_mac_avail_bytes(uint64_t limit, uint64_t footprint, uint64_
     uint64_t used = footprint > gpu_alloc ? footprint : gpu_alloc;
     return limit > used ? limit - used : 1;
 }
+static long pso_keep_rows(void) { return g_pre_tool ? 0 : nvn_keep_rows(getenv("DM_PSO_KEEP"), TARGET_OS_IPHONE); }
 static uint64_t warm_avail_bytes(void) {
     if (g_warm_avail_fn) return g_warm_avail_fn();
 #if TARGET_OS_IPHONE
@@ -25544,6 +25592,26 @@ int mtl_pso_prebuild_tool(void) {
     uint32_t skip_stale;
 } @end
 @implementation WarmScanFile @end
+// DM_PSO_KEEP: the first rows of the prewarm lists (this device's pso_user.tsv first, then the profile's list in its order) loaded from the archive before the first frame and kept, after
+// a compile-only prewarm, which leaves every pipeline to its first draw. A lookup in play reads the pipeline from the disk on the submit thread: 8-46 ms each on an iPhone 17 Pro (Ocarina
+// of Time), against 1.6 ms among many at start. Rows left out, by the limit or the memory guard, go into pso_user.tsv when a draw uses them (g_warm_capped, g_warm_budget_stop:
+// pso_user_record), so the next start loads them first. g_warm_running stays 0: nothing found here is captured again for a compaction
+static void warm_keep(NSArray<NSString *> *paths) {
+    long rows = pso_keep_rows();
+    if (!rows || warm_only() || atomic_load(&g_warm_stop)) return;
+    uint64_t avail = warm_avail_bytes(), floor = nvn_keep_floor(avail);
+    if (!floor) { MLOG("pipelines kept from the start: none, %llu MB of memory headroom (DM_PSO_KEEP)", (unsigned long long)(avail >> 20)); return; }
+    atomic_store(&g_warm_compile_only, 0);
+    g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
+    long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, rows, &lines, &skipped);
+    warm_budget_begin(1); atomic_store(&g_warm_avail_floor, floor);
+    if (lines) warm_prepare(tasks, lines);
+    atomic_store(&g_warm_budget_active, 0);
+    g_warm_dict = nil; g_warm_loads = nil;
+    atomic_store(&g_warm_compile_only, 1);
+    MLOG("pipelines kept from the start: %ld rows of the prewarm lists (%ld more left to their first draw), %llu MB of memory headroom, %llu before (DM_PSO_KEEP)", lines, skipped,
+         (unsigned long long)(warm_avail_bytes() >> 20), (unsigned long long)(avail >> 20));
+}
 static void warm_start(void) {
     if (g_warm_started++) return;
     const char *manifest_env = getenv("DM_PSO_MANIFEST");
@@ -25714,6 +25782,7 @@ static void warm_start(void) {
             warm_keys_save(save_list);
         }
         @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
+        if (compile_only) @autoreleasepool { warm_keep(paths); }
         return;
     }
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);   // Not optional background work: it decides whether the pipelines are ready before the player enters a run
@@ -36316,6 +36385,7 @@ static nvn_hmap g_cps_evict = {.klen = sizeof(cps_key)}, g_cps_warm = {.klen = s
 enum { PSO_CACHE_CAP_DEFAULT = 2000, PSO_CACHE_CAP_SMALL = 1000 };
 static const uint64_t PSO_ROTATE_MIN_NS = 5000000000ull;
 static uint64_t g_pso_rot_last, g_pso_rot_count, g_pso_rot_retired;
+static int env_set(const char *name) { const char *e = getenv(name); return e && *e; }
 static uint32_t pso_cache_cap_for(uint64_t working_set, const char *env) {
     if (env && *env) {
         errno = 0;
@@ -36395,6 +36465,11 @@ static void pso_cache_tick(void) {
     if (gpu_hot < cap64 && tot_hot < cap64 * 2) return;
     int hard = (gpu_hot >= cap64 * 2) || (tot_hot >= cap64 * 4);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (pso_keep_rows()) {   // the pipelines loaded at start (warm_keep) stay while there is headroom, asked once a second: retired, each is an archive lookup in a draw again
+        static uint64_t next; static int held;
+        if (now >= next) { held = nvn_keep_hold(pso_keep_rows(), env_set("DM_PSO_CACHE_CAP"), warm_avail_bytes()); next = now + 1000000000ull; }
+        if (held) return;
+    }
     if (!hard && g_pso_rot_last && now >= g_pso_rot_last && now - g_pso_rot_last < PSO_ROTATE_MIN_NS) return;
     g_pso_rot_last = now;
     pso_cache_rotate_all("watermark", 0);

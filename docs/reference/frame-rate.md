@@ -1571,6 +1571,16 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pso_look_wait`: a non-compiling call during another thread's 200 ms lookup takes the base the lookup found and compiles nothing (fails without the fix: it returned nil at once); during a lookup that finds nothing, followed by a 2 s compile, it returns nil after the lookup, not after the compile; a non-compiling owner still marks a missing base.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate), the owner's play of 2026-11-14 on an iPhone 17 (builds with the prediction's background lookups: 2 fps in Hyrule Castle).
 
+### Archived pipelines loaded one by one at their first draw
+
+- **Symptom:** on an iPhone, frames of 100-420 ms on a first visit, nearly all of it `submit+present`, with `new pipelines 0`, a few `draws with a hybrid pipeline` and only 1-2 ms of pipeline time named. The `pipelines up to frame` line of the same 300 frames shows few `archive lookups found` at 8-46 ms each (`2 / 91.8 ms`), and little of it under `base lookups handed to the background`.
+- **Cause:** an archived pipeline's first use reads it from the disk. In an iPhone 17 Pro's log (kid-with-sword-remake L10.5) that took 1.6 ms among 7,802 at start and 8-46 ms alone in play.
+  - Such a lookup ran on the submit thread, or was waited for there without a limit while a worker made it, and the long-frame line left its time out.
+  - L10.5 loaded all 12,624 rows of its lists at start (6.3 s), so few were left. Since the [compile-only prewarm](memory.md#metal-4-startup-prewarm-hydrates-every-archived-pipeline-into-memory-and-trips-agxs-variant-limit) none is loaded, and every pipeline is looked up at its first draw. The [rotation](memory.md#pipelines-loaded-during-play-are-never-released-and-cross-agxs-compiled-variants-limit) would also retire most of those loaded at start.
+- **Fix:** general, in the host. On iOS the first 14,000 rows of the lists are loaded before the first frame, after the compile-only pass, and stay while there is memory headroom (`warm_keep`, `pso_cache_tick`, `nvn_keep.h`; `DM_PSO_KEEP=0`: as before). A draw's lookup runs on a worker and is waited for within the frame's `DM_PSO_NOWAIT_MS`; after that the draw is skipped until it ends (`pso_look_ready`). The long-frame line's pipeline time includes it.
+- **Check:** `t_keep`, `make -C dm/gfx/tests check_t_pso_look_ready check_t_pso_warm` (`--compile-only-keep`). The effect on a phone is not measured yet.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### An area load read textures from the disk on the submit thread
 
 - **Symptom:** on an iPhone, frames of 80-410 ms for a second or more after an area change, with `new pipelines 0`. Some name tens to hundreds of first uploads at 0.3-1.6 ms each (`149 first, 76.8 MB / 240.4 ms`), others next to none, and all of them a `storage read` of 40-145 MB and 600-16,000 page-ins. The `pool stand-ins up to frame` line shows hundreds of milliseconds more than the line before.
