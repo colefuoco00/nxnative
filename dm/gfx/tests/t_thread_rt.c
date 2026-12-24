@@ -11,7 +11,32 @@ static double feed(nvn_rt *r, uint64_t *f, uint64_t *cpu, int n, double ms, doub
     return got;
 }
 
+// n frames of mcyc M cycles at ghz, one sample each at 30 fps; returns how many of them asked for the nearer deadline
+static int run(nvn_rt_rec *c, uint64_t *now, int n, double mcyc, double ghz, int ok) {
+    int on = 0;
+    for (int i = 0; i < n; i++) { *now += 33333333; on += nvn_rt_recover(c, *now, (uint64_t)(mcyc / ghz * 1e6), (uint64_t)(mcyc * 1e6), 1, 33.3, ok); }
+    return on;
+}
+
 int main(void) {
+    {   // the replay thread's 300-frame means in an iPhone 17 Pro's log at a 30 fps cap (thermal state 0 throughout)
+        nvn_rt_rec c = {0}; uint64_t now = 1000000000;
+        static const double ok[][2] = {{20.56, 3.81}, {16.57, 3.99}, {20.39, 4.04}, {18.87, 3.29}, {19.98, 3.54}, {19.56, 3.35}, {17.17, 2.88}};
+        int on = 0; for (int i = 0; i < 7; i++) on += run(&c, &now, 300, ok[i][0], ok[i][1], 1);
+        check(!on, "clocks of 2.88-4.04 GHz under real work are left alone");
+        check(!run(&c, &now, 300, 1.44, 2.37, 1), "a low clock with little to do is left alone");
+        nvn_rt_rec d = c; uint64_t dn = now; check(run(&d, &dn, 300, 17.15, 1.91, 1) > 0, "17 M cycles a frame at 1.91 GHz is a collapse");
+        d = c; dn = now; on = run(&d, &dn, 300, 24.54, 1.64, 1);
+        check(on > 25 && on < 35 && d.failed == 1 && !d.on, "a trial that brings no more clock ends after a second");
+        check(!run(&d, &dn, 1200, 24.54, 1.64, 1), "and is not repeated for 40 s");
+        check(run(&d, &dn, 900, 24.54, 1.64, 1) > 0 && d.trials == 2, "but is within the next 30 s");
+        d = c; dn = now; run(&d, &dn, 30, 24.54, 1.64, 1); double ms = nvn_rt_recover_ms(&d);
+        check(d.on && ms > 9.4 && ms < 9.6, "24.5 M cycles are declared as 9.5 ms, near the best clock, not the 15 ms they take now");
+        check(run(&d, &dn, 240, 24.54, 3.6, 1) == 240, "a trial that worked is held");
+        check(run(&d, &dn, 300, 24.54, 3.6, 1) < 100 && !d.on && !d.failed, "and ends after 10 s");
+        run(&d, &dn, 30, 24.54, 1.64, 1); check(d.on && d.hold == 2 * RT_REC_HOLD_NS, "a clock that falls again soon after is held twice as long");
+        check(!run(&d, &dn, 1, 24.54, 1.64, 0) && !d.on, "a hot phone or Low Power Mode ends it at once");
+    }
     {   nvn_rt r = {0}; uint64_t f = 10, cpu = 0; nvn_rt_sample(&r, f, cpu, 33.3);
         check(feed(&r, &f, &cpu, RT_WIN - 1, 10, 33.3) == 0, "nothing is declared before a whole window of frames");
         double c = feed(&r, &f, &cpu, 1, 14, 33.3);

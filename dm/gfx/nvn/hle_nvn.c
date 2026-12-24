@@ -3546,6 +3546,7 @@ static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char
 typedef struct {
     const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread
     nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
+    nvn_rt_rec rec; int tight;   // DM_RT_RECOVER: the clock-collapse tracker, and whether the thread declares half the period now
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
     unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
     _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
@@ -3558,7 +3559,7 @@ static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declar
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
     t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
-    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
+    memset(&t->r, 0, sizeof t->r); memset(&t->rec, 0, sizeof t->rec); t->tight = 0; t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
     atomic_store(&t->seen_ns, 0);
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
@@ -3595,13 +3596,31 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
         .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
     kern_return_t kr = thread_policy_set(t->port, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    if (kr == KERN_SUCCESS) { t->r.comp_ms = comp_ms; atomic_store(&t->period_ns, period_ns); atomic_store(&t->comp_us, comp_ns / 1000); if (t->acq) { g_rt_comp_ms = comp_ms; g_rt_period_ms = period_ns / 1e6; uint64_t id; pthread_threadid_np(NULL, &id); atomic_store(&g_rt_acq_tid, id); } }
+    if (kr == KERN_SUCCESS) { t->r.comp_ms = comp_ms; atomic_store(&t->period_ns, period_ns); atomic_store(&t->comp_us, comp_ns / 1000); if (t->acq) { g_rt_comp_ms = comp_ms; g_rt_period_ms = period_ns / 1e6 * (t->tight ? 2 : 1); uint64_t id; pthread_threadid_np(NULL, &id); atomic_store(&g_rt_acq_tid, id); } }
     if (++t->ndecl <= 20 || kr != KERN_SUCCESS)
         LOG("[nvn] %s time-constraint policy (period %.3f ms, computation %.3f ms) %s%s", t->name, period_ns / 1e6, comp_ms, kr == KERN_SUCCESS ? "set" : "failed to set", t->ndecl == 20 ? "; further declarations of this thread only in the thread policy line" : "");
+}
+// DM_RT_RECOVER=1 (off by default; ab: the odd DM_AB phases): a thread whose clock collapsed declares half the period until it has its clock back (nvn_rt.h nvn_rt_recover). Only at
+// periods of 25 ms and more: at 60 fps the deadline is that near already, and the frame step's probe handles it (fstep_cpu_slowed)
+long mtl_ab_phase_now(void);   // nvn_mtl.m (-1 without DM_AB)
+static int rt_recover_on(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DM_RT_RECOVER"); m = e && !strcmp(e, "ab") ? 2 : e && !strcmp(e, "1"); if (m) LOG("[nvn] DM_RT_RECOVER=%s: a frame thread whose clock collapses declares half the frame period until it recovers", e); }
+    if (m != 2) return m;
+    long ph = mtl_ab_phase_now(); return ph >= 0 && (ph & 1);
+}
+static void rt_recover_tick(rt_thr *t, uint64_t d_cpu, uint64_t d_cyc, uint64_t frames, uint64_t period_ns) {
+    unsigned failed = t->rec.failed; int was = t->tight, ok = rt_recover_on() && period_ns >= 25000000ull && dm_thermal_now() <= 1 && !dm_low_power_now();
+    t->tight = nvn_rt_recover(&t->rec, now_ns(), d_cpu, d_cyc, frames, period_ns / 1e6, ok);
+    if (t->tight == was) return;
+    static _Atomic int nl; if (atomic_fetch_add(&nl, 1) >= 60) return;
+    if (t->tight) LOG("[nvn] clock recovery: %s at %.2f GHz (best %.2f), %.2f ms / %.1f M cycles a frame: declares half the period (trial %u)", t->name, t->rec.ghz, t->rec.peak, t->rec.ms, t->rec.mcyc, t->rec.trials);
+    else LOG("[nvn] clock recovery: %s back to the whole period at %.2f GHz (%s)", t->name, t->rec.ghz, !ok ? "off, hot, Low Power Mode or another frame rate" : t->rec.failed != failed ? "the trial brought no more clock; the next in 60 s at the earliest" : "held");
 }
 // On the thread itself, before each piece of its work: one sample a presented frame (its CPU and cycles, its priority), and the declaration when the period or the need moved
 static void rt_tick(rt_thr *t, uint64_t period_ns) {
     uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed), declared = atomic_load_explicit(&t->period_ns, memory_order_relaxed);
+    uint64_t whole = period_ns; if (t->tight) period_ns /= 2;   // rt_recover_tick
     int period_moved = period_ns && period_ns != declared && (t->acq || t->r.comp_ms > 0);
     if (f == t->r.frame && !period_moved) return;
     if (f != t->r.frame) {
@@ -3613,6 +3632,10 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) {
                 if (declared && xi.pth_curpri < 97) atomic_fetch_add(&t->demoted, 1);   // 97: BASEPRI_RTQUEUES, where a time-constraint thread runs
             }
             atomic_fetch_add(&t->frames, 1); atomic_fetch_add(&t->cpu_ns, cpu - t->r.cpu); atomic_fetch_add(&t->cycles, cyc - t->cyc);
+            if (whole && declared && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0)) {
+                int was = t->tight; rt_recover_tick(t, cpu - t->r.cpu, cyc - t->cyc, f - t->r.frame, whole);
+                if (t->tight != was) { period_ns = t->tight ? whole / 2 : whole; t->r.comp_ms = t->tight ? nvn_rt_recover_ms(&t->rec) : fmax(1.25 * t->rec.ms, 1); period_moved = period_ns != declared; }
+            }
         }
         t->cyc = cyc;
         double c = nvn_rt_sample(&t->r, f, cpu, (double)(period_ns ? period_ns : declared) / 1e6);

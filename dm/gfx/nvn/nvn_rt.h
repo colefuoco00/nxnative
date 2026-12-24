@@ -39,3 +39,44 @@ static inline double nvn_rt_sample(nvn_rt *r, uint64_t frame, uint64_t cpu_ns, d
     double c = nvn_rt_need(r->win, RT_WIN, period_ms);
     return !r->comp_ms || c > r->comp_ms * 1.15 || c < r->comp_ms * 0.85 ? c : 0;
 }
+
+// Recovery from a clock collapse (DM_RT_RECOVER, off by default; not measured on a device yet). The declaration above is CPU time at the clock the thread happens to get, so when the
+// performance controller drops the clock the same work takes longer, more is declared, and the slow clock fits the period again: on an iPhone 17 Pro at a 30 fps cap the replay
+// thread's work stayed at 17-20 M cycles a frame while its CPU time went from 5.1 to 9.0 ms (4.04 to 1.91 GHz, thermal state 0), and later to 15 ms at 1.64 GHz with frames late.
+// While a thread's clock is collapsed and its work is a real part of the period, it declares half the period, with the computation its cycles take near its best clock. This does
+// not raise the clock by itself: that the controller answers a nearer deadline is the assumption a device has to confirm. So a trial that brings no more clock within RT_REC_TRY_NS
+// ends, and the next waits RT_REC_RETRY_NS; one that works is held, longer each time the clock falls again soon after. Clock-collapse detection as in nxnative PR #4396
+#define RT_REC_READ_NS  50000000ull      // CPU time a clock reading covers
+#define RT_REC_TRY_NS   1000000000ull    // a trial without more clock ends after this
+#define RT_REC_RETRY_NS 60000000000ull
+#define RT_REC_HOLD_NS  10000000000ull   // the first hold after a trial that worked (doubled up to 8 times this)
+typedef struct {
+    uint64_t cpu, cyc, frames;   // of the current reading
+    double peak, ghz, ms, mcyc;   // the best clock read (GHz), the last reading's clock, CPU ms a frame and M cycles a frame
+    double ghz0; int low, on, worked;   // the clock a trial began at; readings in a row with a collapsed clock; a trial or hold is running, and it brought more clock
+    uint64_t t_on, t_off, retry, hold; unsigned trials, failed;
+} nvn_rt_rec;
+// One sample (the thread's CPU time, cycles and frames since the last); period_ms: the frame period; ok: neither hot nor in Low Power Mode. Returns whether to declare the nearer deadline
+static inline int nvn_rt_recover(nvn_rt_rec *c, uint64_t now, uint64_t d_cpu, uint64_t d_cyc, uint64_t d_frames, double period_ms, int ok) {
+    if (!ok) { if (c->on) c->t_off = now; c->on = c->low = 0; c->cpu = c->cyc = c->frames = 0; return 0; }
+    c->cpu += d_cpu; c->cyc += d_cyc; c->frames += d_frames;
+    if (c->cpu >= RT_REC_READ_NS && c->frames) {
+        double g = (double)c->cyc / (double)c->cpu; c->ms = (double)c->cpu / 1e6 / (double)c->frames; c->mcyc = (double)c->cyc / 1e6 / (double)c->frames;
+        c->cpu = c->cyc = c->frames = 0;
+        if (g > 0.2 && g < 10) { c->ghz = g; if (g > c->peak) c->peak = g; }
+        // little work at a low clock is what the controller is for; collapsed is under 65 % of the best clock with a fifth of the period spent
+        c->low = c->peak >= 2.5 && c->ghz < 0.65 * c->peak && c->ms >= 0.2 * period_ms ? c->low + 1 : 0;
+        if (c->on && c->ghz >= 1.25 * c->ghz0) c->worked = 1;
+    }
+    if (!c->on) {
+        if (c->low < 3 || now < c->retry) return 0;
+        c->hold = c->t_off && now - c->t_off < RT_REC_HOLD_NS ? (c->hold * 2 < 8 * RT_REC_HOLD_NS ? c->hold * 2 : 8 * RT_REC_HOLD_NS) : RT_REC_HOLD_NS;
+        c->on = 1; c->worked = 0; c->ghz0 = c->ghz; c->t_on = now; c->trials++;
+        return 1;
+    }
+    if (!c->worked && now - c->t_on >= RT_REC_TRY_NS) { c->on = c->low = 0; c->failed++; c->retry = now + RT_REC_RETRY_NS; c->t_off = 0; }
+    else if (c->worked && now - c->t_on >= c->hold) { c->on = c->low = 0; c->t_off = now; }
+    return c->on;
+}
+// The computation to declare then (ms): 1.25 x the thread's cycles a frame at 80 % of its best clock
+static inline double nvn_rt_recover_ms(const nvn_rt_rec *c) { double ms = c->peak > 0 ? 1.25 * c->mcyc / (0.8 * c->peak) : 0; return ms < 1 ? 1 : ms; }
