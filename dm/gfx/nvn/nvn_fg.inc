@@ -55,7 +55,7 @@ static double fg_fixed_scale(void) {
 // Timing and statistics state
 static id<MTL4CounterHeap> g_fg_heap;
 static id<MTLBuffer> g_fg_tsbuf;   // 8 bytes: 4-byte copy around timestamp writes (a timestamp in an empty encoder reads 0)
-static double g_fg_gpu_last;
+static double g_fg_gpu_last; static _Atomic uint64_t g_fg_gpu_avg_us;   // the interpolation's GPU time: the last, and a running mean (1/16 a sample; 0: none since the last step)
 static uint64_t g_fg_seq;
 static int g_fg_warm;
 static uint64_t g_fg_made, g_fg_resets;
@@ -78,6 +78,7 @@ static void fg_gpu_note(double s, NSUInteger w, NSUInteger h) {
     g_fg_gpu_last = s;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static double v[600]; static int n;
     if (!(s > 0 && s < 1)) return;
+    { uint64_t a = atomic_load(&g_fg_gpu_avg_us), us = (uint64_t)(s * 1e6); atomic_store(&g_fg_gpu_avg_us, a ? (a * 15 + us) / 16 : us); }
     pthread_mutex_lock(&mu);
     v[n++] = s * 1e3;
     if (n == 600) {
@@ -89,12 +90,14 @@ static void fg_gpu_note(double s, NSUInteger w, NSUInteger h) {
 }
 
 // ---------- Shown-size snapshot downscaler ----------
+static _Atomic uint64_t g_fg_shown_px;   // the pixels of the last picture as shown, for the next step (link callback)
 static int fg_shown_size(NSUInteger cw, NSUInteger ch, NSUInteger *tw, NSUInteger *th) {
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer(); if (!layer || !cw || !ch) return 0;
     CGSize ds = layer.drawableSize; if (ds.width < 16 || ds.height < 16) return 0;
     double s = fmin(fmin(ds.width / cw, ds.height / ch), 1.0);
-    double f = fg_fixed_scale();
-    if (f > 0) s *= f;
+    double f = fg_fixed_scale(), px = cw * s * ch * s;
+    atomic_store(&g_fg_shown_px, (uint64_t)px);
+    s *= f > 0 && f < 1 ? f : nvn_fgs_factor(px, atomic_load(&g_fg_step));   // made lighter while frames keep dropping (nvn_fg_size.h); the present's bilinear pass brings it back
     if (!(s < 0.95) || s < 0.25) return 0;
     *tw = MAX((NSUInteger)lround(cw * s), 16); *th = MAX((NSUInteger)lround(ch * s), 16); return 1;
 }
