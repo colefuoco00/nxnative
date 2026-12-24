@@ -33,6 +33,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Declare the MetalFX properties the macOS 26 SDK lacks (dm/gfx/tests/sdk26_metalfx.h)
+        run: |
+          perl -0pi -e 's|(#import <MetalFX/MetalFX.h>[^\n]*\n)|$1#import "../tests/sdk26_metalfx.h"\n|' dm/gfx/nvn/nvn_mtl.m
+          grep -n sdk26_metalfx dm/gfx/nvn/nvn_mtl.m
       - name: Cache third-party static libraries (libvpx, dav1d, opus)
         id: thirdparty-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -62,20 +66,25 @@ jobs:
           command -v ccache || brew install ccache
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
       - name: Host unit tests (dm/host/tests)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           make -C dm/host/tests GAME="$GAME" -j3 CCACHE=ccache run 2>&1 | tee logs/host-tests.log
       - name: ThreadSanitizer (audio, HID and guest memory)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           make -C dm/host/tests GAME="$GAME" -j3 CCACHE=ccache tsan memory-tsan 2>&1 | tee logs/tsan.log
       - name: Thermal cap and ThreadSanitizer (concurrent frame-cap readers)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           make -C dm/gfx/tests GAME="$GAME" -j3 CCACHE=ccache check_t_thermal thermal-tsan 2>&1 | tee logs/thermal.log
       - name: CPU texture layout and deswizzle tests
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           make -C dm/gfx/tex/tests t_tex 2>&1 | tee logs/texture-build.log
           dm/gfx/tex/tests/t_tex 2>&1 | tee logs/texture-tests.log
       - name: CPU-only gfx tests (dm/gfx/tests)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           cd dm/gfx/tests
@@ -111,6 +120,7 @@ jobs:
           sys.exit(failed)
           PY
       - name: Direct OpenGL imports and EGL lookup (CPU checks)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: make -C dm/gfx/tests GAME="$GAME" -j3 CCACHE=ccache gl-imports-cpu 2>&1 | tee logs/gl-imports.log
       - name: ccache stats
         if: always()
@@ -130,6 +140,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Declare the MetalFX properties the macOS 26 SDK lacks (dm/gfx/tests/sdk26_metalfx.h)
+        run: |
+          perl -0pi -e 's|(#import <MetalFX/MetalFX.h>[^\n]*\n)|$1#import "../tests/sdk26_metalfx.h"\n|' dm/gfx/nvn/nvn_mtl.m
+          grep -n sdk26_metalfx dm/gfx/nvn/nvn_mtl.m
       - name: Cache third-party static libraries (libvpx, dav1d, opus)
         id: thirdparty-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -158,20 +172,25 @@ jobs:
           command -v ccache || brew install ccache
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
       - name: Registration sections (all producers, ASan and UBSan, no global ignorelist)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           make -C dm/gfx/tests GAME="$GAME" -j3 CCACHE=ccache registration-asan 2>&1 | tee logs/registration-asan.log
       - name: Native Yaz0 decoder (ASan and UBSan, exact-size buffers)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           make -C dm/gfx/tests yaz0-asan 2>&1 | tee logs/yaz0-asan.log
       - name: ASan and UBSan, every host unit test (dm/host/tests)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           make -C dm/host/tests GAME="$GAME" -j3 CCACHE=ccache asan 2>&1 | tee logs/host-asan.log
       - name: ASan and UBSan, CPU texture layout and deswizzle test (dm/gfx/tex/tests)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: make -C dm/gfx/tex/tests asan 2>&1 | tee logs/texture-asan.log
       - name: ThreadSanitizer, the host tests that start threads (dm/host/tests)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: make -C dm/host/tests GAME="$GAME" -j3 CCACHE=ccache tsan-threads 2>&1 | tee logs/host-tsan-threads.log
       - name: ccache stats
         if: always()
@@ -191,6 +210,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Declare the MetalFX properties the macOS 26 SDK lacks (dm/gfx/tests/sdk26_metalfx.h)
+        run: |
+          perl -0pi -e 's|(#import <MetalFX/MetalFX.h>[^\n]*\n)|$1#import "../tests/sdk26_metalfx.h"\n|' dm/gfx/nvn/nvn_mtl.m
+          grep -n sdk26_metalfx dm/gfx/nvn/nvn_mtl.m
       - name: Cache third-party static libraries (libvpx, dav1d, opus)
         id: thirdparty-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -225,6 +248,7 @@ jobs:
           xcodebuild -version
           xcrun metal --version
       - name: Mac host for three profiles (Vulkan, NVN, OpenGL)
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           # Wonder: NVN; Hades: Vulkan; Digimon Story Cyber Sleuth: OpenGL. All three reuse the libvpx/dav1d/opus cache and ccache.
@@ -235,6 +259,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: Every remaining gfx test compiled, not run
+        if: ${{ !cancelled() }}   # each step reports, whatever the ones before found
         run: |
           mkdir -p logs
           cd dm/gfx/tests
@@ -243,7 +268,7 @@ jobs:
           all_tests=$(sed -n 's/^\(t_[a-z0-9_]*\):.*/\1/p' Makefile | LC_ALL=C sort -u)
           rem_tests=$(LC_ALL=C comm -23 <(printf '%s\n' $all_tests | LC_ALL=C sort -u) <(printf '%s\n' $covered | LC_ALL=C sort -u))
           echo "$rem_tests" | tr '\n' ' '; echo
-          make GAME="$GAME" -j3 CCACHE=ccache DEBUG= $rem_tests 2>&1 | tee ../../../logs/gfx-tests-build.log
+          make -k GAME="$GAME" -j3 CCACHE=ccache DEBUG= $rem_tests 2>&1 | tee ../../../logs/gfx-tests-build.log
       - name: ccache stats
         if: always()
         run: ccache -s || true
