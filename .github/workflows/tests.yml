@@ -6,7 +6,7 @@ name: tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, smooth]
   workflow_dispatch:
 
 permissions:
