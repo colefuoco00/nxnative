@@ -103,6 +103,7 @@ SWITCH_BINDING = [
     ('pad_theme', '', {'what': "the touch controls' look (HookLink)", 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "HookLink's tuning for this game"}),
     ('pool_skip_retired', '', {'what': "retired texture IDs get the dummy in pool tables (HookLink)", 'now': 'game', 'goal': 'game', 'purpose': 'memory', 'why': "HookLink's tuning for this game"}),
     ('potato', '', {'what': "Potato mode's settings (HookLink)", 'now': 'game', 'goal': 'game', 'purpose': 'power', 'why': "HookLink's tuning for this game"}),
+    ('ios_env', '', {'what': "the iPhone's own switch defaults", 'now': 'game', 'goal': 'game', 'purpose': 'power', 'why': 'settings tuned on a phone for this game'}),
     ('pso_gpu', '', {'what': "the GPU the pipeline archive is built for (HookLink)", 'now': 'game', 'goal': 'game', 'purpose': 'shaders', 'why': "HookLink's tuning for this game"}),
     ('upscaler_chain', '', {'what': "the game's upscaler chain, drawn by MetalFX (HookLink)", 'now': 'game', 'goal': 'game', 'purpose': 'rendering', 'why': "HookLink's tuning for this game"}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),

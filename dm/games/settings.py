@@ -87,6 +87,7 @@ def build(gid, patched, control, other_programs=()):
     platform = os.environ.get('SETTINGS_PLATFORM') or 'ios'
     if platform not in ('ios', 'mac'): sys.exit(f'SETTINGS_PLATFORM must be ios or mac: {platform}')
     g = game.load(gid)
+    ios_env = game.ios_env(g)
     macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
     mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
@@ -159,6 +160,7 @@ def build(gid, patched, control, other_programs=()):
             if can is not None and want not in can: sys.exit(f'settings.tsv:{n}: needs a value {need} never takes: {want} (it takes {", ".join(sorted(can))})')
         if not shown(cond, n): continue
         s = {'env': var, 'kind': kind, 'section': section, 'label': label, 'note': note, 'default': value(default, n), **m}
+        if platform == 'ios' and var in ios_env: s['default'] = ios_env[var]   # the profile's own default for an iPhone (game.tsv ios_env)
         if var == 'DM_PRESET': s['sets'] = [kv.split('=')[0] for kv in macro('DM_GAME_POTATO', n).split(',') if kv]   # the rows Potato mode sets: the launcher locks them while it is on
         if var == 'DM_RENDER_SCALE' and base: s['base'] = base   # the render scale in pixels, for the console mode chosen
         if var == 'DM_RENDER_SCALE':   # a game's own slider (kid-with-sword-remake's FF line, HookLink VX1; game.tsv render_scale min:max:step, render_scale_default, render_scale_marks value=label,...)

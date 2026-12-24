@@ -691,8 +691,20 @@ static void dm_preset_apply(void) {
         setenv(kv, eq + 1, 1); LOG("Potato mode: %s=%s", kv, eq + 1);
     }
 }
+// The profile's switch defaults for an iPhone or iPad (game.tsv ios_env, DM_GAME_IOS_ENV: <VAR>=<value> separated by spaces), under everything the player, the launcher or an env file set
+static void dm_ios_env_apply(void) {
+#if TARGET_OS_IPHONE
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", DM_GAME_IOS_ENV);
+    for (char *save = NULL, *kv = strtok_r(buf, " ", &save); kv; kv = strtok_r(NULL, " ", &save)) {
+        char *eq = strchr(kv, '='); if (!eq) continue; *eq = 0;
+        if (getenv(kv)) continue;
+        setenv(kv, eq + 1, 0); LOG("this game's default on iOS: %s=%s", kv, eq + 1);
+    }
+#endif
+}
 void dm_fps_state_apply(void) {
     dm_preset_apply();
+    dm_ios_env_apply();
     // Cool mode (DM_COOL=1, the launcher's Cool mode; kid-with-sword-remake FF9, HookLink VX1): less GPU work, so a phone keeps its clocks longer. The GPU heats an iPhone 18 Pro most at
     // 30 fps with frame generation (the game's own frame 21-24 ms of each 33 ms, the interpolation 2-6 ms more; iOS cut the CPU clock 3.9 -> 1.6 GHz after 145 s). It sets the 3D views to
     // 0.5 (DM_RENDER_SCALE, unless already lower) and frame generation's frames to 0.5 of the size shown (DM_FRAMEGEN_SCALE, unless already lower: HookLink's launcher always passes it).

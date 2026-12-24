@@ -98,6 +98,10 @@ pool_skip_retired	on
 # savers (the GPU memory guard, the texture recycle bin, lazy textures, big pools in the guest files) were written on an engine whose memory code nxnative has since rewritten: main's
 # own render-target release, pool chunks, stand-ins and HookLink's idle retirement and pool_skip_retired stand for them here
 potato	DM_RENDER_SCALE=0.25,DM_FRAMEGEN_SCALE=0.5,DM_PSO_WARM_ONLY=1,DM_NVN_ALIAS_HI=60,DM_NVN_ALIAS_LO=50,DM_SHADOW_SCALE=0.25
+# What kid-with-sword-remake L10.5 was built with (its README's env.txt), which this branch had lost: the game's lower-priority threads may use the efficiency cores (the game's workers at
+# priority 45 stay with its main thread), the two finest levels of large textures left out instead of one, no render pass split in two (each split stores and loads the attachments), and
+# texture filtering at most 4x (L9.2: less GPU work a frame). An iPhone 17 Pro ran them at a steady 30 fps. A player build drops the last two from an env file, so they live here
+ios_env	DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4
 # kid-with-sword-remake L8: with a mod on, the game reads no input for the first 660 presented frames (about 20-25 s from start; a "Getting ready" banner on iPhone). A mod's
 # piece of Link set up before about frame 600 is never drawn that session (the Goku mod, 23 launches: every setup at frame 589 or earlier invisible, at 680 or later drawn; the
 # game's reason not found), and a save cannot be loaded before the hold ends, so the setup lands after it. Without mods there is no hold. DM_MOD_INPUT_HOLD=<frames> overrides

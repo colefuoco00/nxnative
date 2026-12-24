@@ -75,6 +75,23 @@ class UpscalerSetting(unittest.TestCase):
                 if up:self.assertEqual((up[0]['default'],up[0]['options']),('metalfx',[['game',"Game's own"],['metalfx','MetalFX']]))
 
 
+class IosEnvDefaults(unittest.TestCase):
+    def test_the_profile_sets_an_iphones_defaults(self):
+        class G(dict): id = 'test'
+        self.assertEqual(settings.game.ios_env(G(ios_env='DM_QOS_MAP=1 DM_QOS_EDGES=45,59')), {'DM_QOS_MAP': '1', 'DM_QOS_EDGES': '45,59'})
+        self.assertEqual(settings.game.ios_env(G()), {})
+        for bad in ('DM_X', 'PATH=/x', 'DM_X=a"b'):
+            with self.assertRaises(ValueError): settings.game.ios_env(G(ios_env=bad))
+        oot = settings.game.load('0400486024DEC000')
+        self.assertIn('#define DM_GAME_IOS_ENV "DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4"', settings.game.header_one(oot))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
+            (Path(tmp) / 'main.fixups.tsv').write_text('')
+            for gid, want in (('0400486024DEC000', '1'), ('010056B015FE8000', '0')):
+                with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': 'ios', 'GFXAPI': 'nvn'}):
+                    rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
+                self.assertEqual(rows['DM_QOS_MAP']['default'], want, gid)
+
+
 class Arm32Modules(unittest.TestCase):
     def test_module_helpers_find_arm32_guest_images_only(self):
         with tempfile.TemporaryDirectory() as tmp:
