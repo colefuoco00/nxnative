@@ -1,0 +1,25 @@
+{
+ "0400486024DEC000": {
+  "main": {
+   "TEXT_END": "0x3c461d0",
+   "PATCH_OFF": "0x4eb0000",
+   "KEY_PAGE_OFF": "0x4ea0000",
+   "KEY_PAGE_SIZE": "0x4000",
+   "size": "0x5101ddc"
+  },
+  "subsdk0": {
+   "TEXT_END": "0x84770",
+   "PATCH_OFF": "0xf0000",
+   "KEY_PAGE_OFF": "0xe0000",
+   "KEY_PAGE_SIZE": "0x4000",
+   "size": "0x110f28"
+  },
+  "sdk": {
+   "TEXT_END": "0x87e850",
+   "PATCH_OFF": "0x1090000",
+   "KEY_PAGE_OFF": "0x1080000",
+   "KEY_PAGE_SIZE": "0x4000",
+   "size": "0x118d450"
+  }
+ }
+}

@@ -1,0 +1,46 @@
+# The iPhone app without game code, for the split build: git push fork smooth:smooth-app starts it. An attempt no runner takes within 15 minutes is dropped, so it asks again, up to 8 times.
+name: smooth-app
+
+on:
+  push:
+    branches: [smooth-app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smooth-app
+  cancel-in-progress: true
+
+jobs:
+  app-1:
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-2:
+    needs: [app-1]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-3:
+    needs: [app-1, app-2]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-4:
+    needs: [app-1, app-2, app-3]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran || needs.app-3.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-5:
+    needs: [app-1, app-2, app-3, app-4]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran || needs.app-3.outputs.ran || needs.app-4.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-6:
+    needs: [app-1, app-2, app-3, app-4, app-5]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran || needs.app-3.outputs.ran || needs.app-4.outputs.ran || needs.app-5.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-7:
+    needs: [app-1, app-2, app-3, app-4, app-5, app-6]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran || needs.app-3.outputs.ran || needs.app-4.outputs.ran || needs.app-5.outputs.ran || needs.app-6.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml
+  app-8:
+    needs: [app-1, app-2, app-3, app-4, app-5, app-6, app-7]
+    if: ${{ !cancelled() && !(needs.app-1.outputs.ran || needs.app-2.outputs.ran || needs.app-3.outputs.ran || needs.app-4.outputs.ran || needs.app-5.outputs.ran || needs.app-6.outputs.ran || needs.app-7.outputs.ran) }}
+    uses: ./.github/workflows/smooth-app-job.yml

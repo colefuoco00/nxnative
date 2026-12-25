@@ -23,6 +23,8 @@ import game
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new scratch directory for inputs and build products')
+    parser.add_argument('--layout', type=Path, help='module sizes by game (layouts.json): the blank modules take the real ones\' section sizes, '
+                        'so the real code can be written over them where the game files are')
     args = parser.parse_args()
     profile = game.load(os.environ.get('GAME') or os.environ.get('DM_GAME'))
     root = args.output.resolve()
@@ -44,11 +46,15 @@ def main():
     patched = root / 'patched'
     patched.mkdir()
     modules = profile.words('modules')
+    layout = json.loads(args.layout.read_text())[profile.id] if args.layout else {}
     for name in modules:
-        (patched / f'{name}.patched.bin').write_bytes(bytes(0x10000))
+        row = dict(layout.get(name, {}))
+        with open(patched / f'{name}.patched.bin', 'wb') as f:
+            f.truncate(int(row.pop('size', '0x10000'), 16))
         fixups = patched / f'{name}.fixups.tsv'
-        fixups.write_text('# TEXT_END 0x4000\n# PATCH_OFF 0xc000\n'
-                          '# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n'
+        fixups.write_text((''.join(f'# {k} {v}\n' for k, v in row.items()) if row else
+                           '# TEXT_END 0x4000\n# PATCH_OFF 0xc000\n'
+                           '# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n') +
                           '# ALIAS_CUT\t0x100\t1f2003d5\t00000000\n')
         shutil.copyfile(fixups, tables / fixups.name)
 

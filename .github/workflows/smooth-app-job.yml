@@ -1,0 +1,58 @@
+# The unsigned iPhone app with blank game modules of the real ones' sizes (build_smoke.py --layout): no game files here. The app is kept for a week; the game's code is written into it on the
+# computer that has the game. Called by smooth-app.yml.
+name: smooth-app-job
+
+on:
+  workflow_call:
+    outputs:
+      ran:
+        value: ${{ jobs.app.outputs.ran }}
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Blank iPhone app
+    runs-on: xcode-27
+    timeout-minutes: 45
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      GAME: 0400486024DEC000
+    steps:
+      - id: ran
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+      - name: Install the selected Xcode's Metal toolchain
+        run: xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build the app
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 dm/ios/tools/build_smoke.py --output "$RUNNER_TEMP/app" --layout dm/ios/tools/layouts.json 2>&1 | tee logs/app-build.log
+      - name: Pack the app
+        run: |
+          cd "$RUNNER_TEMP/app/derived/Build/Products/Release-iphoneos"
+          rm -rf DmIOS.app/romfs DmIOS.app/msl
+          ditto -c -k --keepParent DmIOS.app "$GITHUB_WORKSPACE/DmIOS-blank.zip"
+          cd "$RUNNER_TEMP/app/project"; cat Gen/dm.xcconfig > "$GITHUB_WORKSPACE/dm.xcconfig"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iphone-app-blank
+          path: |
+            DmIOS-blank.zip
+            dm.xcconfig
+            dm/ios/tools/layouts.json
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-app
+          path: logs
+          retention-days: 7
