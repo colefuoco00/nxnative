@@ -2,10 +2,14 @@
 // usage: t_romfs_stream <folder for the phone's copies> <port> <game image> <shader image> <seconds> : reads both images through the stream from many threads for that long and compares
 // every byte with the originals. The switch DM_STREAM_MB the server sends makes blocks go and come back; STREAM_AGE makes that quick
 #include "../romfs_image.h"
+#include "../dm_input.h"
 #include <pthread.h>
 #include <sys/mman.h>
 #include <time.h>
 
+static _Atomic uint64_t g_btn, g_btn_seen; static _Atomic int g_ly, g_remote;   // the controller the server plays (test_romfs_stream.py)
+void dm_pad_set_player(int p, uint64_t b, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { (void)lx; (void)rx; (void)ry; if (!p) { g_btn = b; g_btn_seen |= b; if (b) g_ly = ly; } }
+void dm_remote_pad(int on) { g_remote |= 1 << on; }
 static romfs_img *g_img[2]; static int g_orig[2]; static uint64_t g_size[2]; static time_t g_start, g_end; static _Atomic int g_bad; static _Atomic uint64_t g_reads;
 static uint32_t rnd(uint32_t *s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
 enum { AREA = 12 << 20 };
@@ -49,6 +53,7 @@ int main(int argc, char **argv) {
     g_start = time(NULL); g_end = g_start + atoi(argv[5]);
     for (intptr_t i = 0; i < 8; i++) pthread_create(&t[i], NULL, i < 6 ? reader : mapper, (void *)i);
     for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    if (g_btn_seen != (DM_BTN_B | DM_BTN_ZL) || g_ly < 32000 || g_btn || g_remote != 3) { fprintf(stderr, "controller: buttons %#llx, now %#llx, stick %d, on/off %d\n", (unsigned long long)g_btn_seen, (unsigned long long)g_btn, g_ly, g_remote); g_bad = 1; }
     stat(p0, &st);
     printf("%s reads=%llu kept_mb=%.1f\n", g_bad ? "BAD" : "OK", (unsigned long long)g_reads, st.st_blocks * 512 / 1e6);
     if (!strcmp(getenv("DM_STREAM_MB"), "1000")) sleep(6);   // the map is saved every 5 s: the next start finds it

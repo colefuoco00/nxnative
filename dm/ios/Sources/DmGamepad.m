@@ -1361,6 +1361,7 @@ static void pads_reread(void) {
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) read_pad(g_held[p]);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
 }
+static _Atomic int g_remote_pad;   // a test build's controller on the computer (hle_romfs_stream.c pad_receiver)
 - (void)padsChanged:(NSNotification *)note {
     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
     if (gone) pad_unlisten(gone);   // even a controller still waiting for its first press can have a handler
@@ -1368,7 +1369,7 @@ static void pads_reread(void) {
         BOOL usable = pad_usable(c);
         if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)");
     }
-    BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
+    BOOL any = (g_merge ? pads_merged(gone) : pads_slotted(gone)) || atomic_load(&g_remote_pad);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_padConnected && !any) self->_kbHidden = NO;
         self->_padConnected = any;
@@ -1376,6 +1377,10 @@ static void pads_reread(void) {
     });   // the touch gamepad hides while any controller is connected or after a mapped keyboard key press; recheck the gear when controls return
 }
 @end
+void dm_remote_pad(int on) {   // any thread
+    atomic_store(&g_remote_pad, on);
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_view padsChanged:nil]; });
+}
 
 // The controller applet's prompt (front.h front_ctrl_support, ctrl_prompt.h; GitHub issue #1640), as the Mac's (front_mac.m): the game asked for more players than it sees, and
 // the game's thread waits while a card is up over the game. A controller that joins meanwhile is a player at once (its first button with DM_PAD_PRESS_TO_JOIN, its connection

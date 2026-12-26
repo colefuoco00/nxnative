@@ -1,4 +1,4 @@
-"""Feed a test build of the iPhone app its game files over USB (dm/host/hle_romfs_stream.c), and keep the log it sends back.
+"""Feed a test build of the iPhone app its game files over USB (dm/host/hle_romfs_stream.c), keep the log it sends back, and play it with this computer's controller (Windows).
 
     python dm/ios/tools/stream_server.py --romfs RomFS.img --shaders b-<chain>.img [--env switches.txt] [--logs folder]
 
@@ -15,7 +15,7 @@ import threading
 import time
 
 PORT, DATA = 27183, 4   # hle_romfs_stream.c: ROMFS_STREAM_PORT; its pool holds 8
-HELLO, ACK, REQ = struct.Struct('<8sII4Q'), struct.Struct('<IIQ'), struct.Struct('<IIQ')
+HELLO, ACK, REQ, PAD = struct.Struct('<8sII4Q'), struct.Struct('<IIQ'), struct.Struct('<IIQ'), struct.Struct('<2I4h')
 MAX_LEN = 32 * (128 << 10)
 
 
@@ -65,9 +65,37 @@ def phone_socket(port):
     return None
 
 
+# XInput's buttons as dm_input.h's, by position: an Xbox pad's bottom button (A) is the Switch's bottom one (B)
+XINPUT = {0x1000: 1 << 1, 0x2000: 1 << 0, 0x4000: 1 << 3, 0x8000: 1 << 2, 0x40: 1 << 4, 0x80: 1 << 5, 0x100: 1 << 6, 0x200: 1 << 7,
+          0x10: 1 << 10, 0x20: 1 << 11, 0x4: 1 << 12, 0x1: 1 << 13, 0x8: 1 << 14, 0x2: 1 << 15}
+
+
+def pad_message(buttons, lt, rt, axes):
+    b = sum(v for k, v in XINPUT.items() if buttons & k) | (lt > 30) << 8 | (rt > 30) << 9
+    return PAD.pack(1, b, *(max(a, -32767) for a in axes))
+
+
+class XInput:
+    """The first controller Windows shows as an Xbox one. Read whichever window is in front."""
+    def __init__(self):
+        import ctypes as c
+
+        class State(c.Structure):
+            _fields_ = [('packet', c.c_uint32), ('buttons', c.c_uint16), ('lt', c.c_ubyte), ('rt', c.c_ubyte), ('axes', c.c_int16 * 4)]
+        self.state, self.ref, self.dll, self.slot, self.next = State(), c.byref, c.WinDLL('xinput1_4.dll'), None, 0.0
+
+    def read(self):
+        if self.slot is None:   # asking an empty slot is slow: once a second
+            if time.monotonic() < self.next: return PAD.pack(0, 0, 0, 0, 0, 0)
+            self.next = time.monotonic() + 1
+            self.slot = next((i for i in range(4) if not self.dll.XInputGetState(i, self.ref(self.state))), None)
+        if self.slot is None or self.dll.XInputGetState(self.slot, self.ref(self.state)): self.slot = None; return PAD.pack(0, 0, 0, 0, 0, 0)
+        return pad_message(self.state.buttons, self.state.lt, self.state.rt, self.state.axes)
+
+
 class Server:
-    def __init__(self, files, env='', logs='.', tcp=None, say=print):
-        self.files, self.logs, self.tcp, self.say = files, logs, tcp, say
+    def __init__(self, files, env='', logs='.', tcp=None, say=print, pad=None):
+        self.files, self.logs, self.tcp, self.say, self.pad_reader = files, logs, tcp, say, pad
         self.env = env.encode(); self.ids = [image_id(p) for p in files]
         self.lock, self.stop = threading.Lock(), threading.Event()
         self.up = self.sent = self.requests = 0; self.drop_every = 0   # drop_every: the tests' unplugged cable
@@ -113,6 +141,13 @@ class Server:
                 if n > 1 << 20: raise ConnectionError('not a log')
                 if n: f.write(recv_exact(s, n)); f.flush()
 
+    def pad(self, s):
+        last, sent = None, 0.0
+        while not self.stop.is_set():
+            m, now = self.pad_reader.read(), time.monotonic()
+            if m != last or now - sent > 0.5: s.sendall(m); last, sent = m, now
+            time.sleep(0.004)
+
     def worker(self, kind):
         while not self.stop.is_set():
             s = None
@@ -122,7 +157,7 @@ class Server:
                     with self.lock:
                         self.up += 1
                         if self.up == 1: self.say('The phone is connected.')
-                    try: self.log(s, run) if kind else self.data(s)
+                    try: self.log(s, run) if kind == 1 else self.pad(s) if kind == 2 else self.data(s)
                     finally:
                         with self.lock:
                             self.up -= 1
@@ -133,7 +168,7 @@ class Server:
             self.stop.wait(0.05 if self.tcp else 0.4)
 
     def start(self):
-        self.threads = [threading.Thread(target=self.worker, args=(int(i == DATA),), daemon=True) for i in range(DATA + 1)]
+        self.threads = [threading.Thread(target=self.worker, args=(k,), daemon=True) for k in [0] * DATA + [1] + [2] * bool(self.pad_reader)]
         for t in self.threads: t.start()
 
 
@@ -146,7 +181,7 @@ def main():
         with open(a.env, encoding='utf-8') as f: env = '\n'.join(x.strip() for x in f if x.strip() and not x.startswith('#'))
     os.makedirs(a.logs, exist_ok=True)
     tcp = (a.tcp.rsplit(':', 1)[0], int(a.tcp.rsplit(':', 1)[1])) if a.tcp else None
-    sv = Server([a.romfs, a.shaders], env, a.logs, tcp); sv.start()
+    sv = Server([a.romfs, a.shaders], env, a.logs, tcp, pad=XInput() if sys.platform == 'win32' else None); sv.start()
     print('Ready. Open the test app on the phone. Ctrl+C here ends it.', flush=True)
     last = -1
     try:

@@ -1,7 +1,9 @@
 // The phone's side of a test build that reads its game files from a computer over USB (romfs_stream.h). The computer (dm/ios/tools/stream_server.py) connects through usbmuxd and keeps
 // NDATA connections open; a thread that needs blocks takes one, asks for a run of them and writes them into the image's sparse file. While the cable is out the game waits where it reads.
-// <image>.map says which blocks the file holds, so the next start fetches only what is new.
+// The computer's controller comes the same way, as player 1's. <image>.map says which blocks the file holds, so the next start fetches only what is new.
 #include "romfs_stream.h"
+#include "dm_input.h"
+#include "stick_deadzone.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,9 +27,10 @@ enum { BLK = 128 << 10, RUN = 32, NDATA = 8, NONE = 0, HAVE = 1, BUSY = 2 };
 #define MSG_NOSIGNAL 0
 #endif
 #define SLOG(...) do { fprintf(stderr, "[stream] " __VA_ARGS__); fputc('\n', stderr); } while (0)
-typedef struct { char magic[8]; uint32_t kind, env_len; uint64_t size[ROMFS_STREAM_FILES], id[ROMFS_STREAM_FILES]; } hello_msg;   // kind 0: a data connection, 1: the log's
+typedef struct { char magic[8]; uint32_t kind, env_len; uint64_t size[ROMFS_STREAM_FILES], id[ROMFS_STREAM_FILES]; } hello_msg;   // kind 0: a data connection, 1: the log's, 2: the controller's
 typedef struct { uint32_t ok, pad; uint64_t run; } hello_ack;
 typedef struct { uint32_t file, len; uint64_t off; } block_req;
+typedef struct { uint32_t on, buttons; int16_t axis[4]; } pad_msg;   // buttons: DM_BTN_* by position; axis: left x, y, right x, y; on: the computer has a controller
 typedef struct { char magic[8]; uint64_t size, id; } map_head;
 typedef struct { int fd; dev_t dev; ino_t ino; uint64_t size, id, have; uint32_t n; uint8_t *st; uint32_t *touch; char path[1024]; } image;
 
@@ -231,6 +234,21 @@ static void *log_sender(void *p) {   // the whole log from its start, then what 
     if (f >= 0) close(f);
     close(c); return NULL;
 }
+__attribute__((weak)) void dm_remote_pad(int on) { (void)on; }   // DmGamepad.m: the touch controls hide while the computer's controller plays
+static void *pad_receiver(void *p) {   // a message at each change and twice a second: without one for 5 s the cable is out, and nothing stays pressed
+    int c = (int)(intptr_t)p, on = 0; pad_msg m;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    while (recv_all(c, &m, sizeof m)) {
+        int32_t s[4]; uint64_t b = dm_pad_letters() ? dm_face_by_letter(m.buttons) : m.buttons;
+        for (int i = 0; i < 4; i += 2) stick_deadzone_stick_f((float)m.axis[i] / 32767.0f, (float)m.axis[i + 1] / 32767.0f, stick_deadzone_for(i / 2, STICK_DEADZONE_GC_DEFAULT), &s[i], &s[i + 1]);
+        if (!m.on != !on) { on = !!m.on; SLOG("the computer's controller: %s", on ? "player 1" : "gone"); dm_remote_pad(on); if (!on) dm_pad_set_player(0, 0, 0, 0, 0, 0); }
+        if (on) dm_pad_set_player(0, b, s[0], s[1], s[2], s[3]);
+    }
+    if (on) { dm_pad_set_player(0, 0, 0, 0, 0, 0); dm_remote_pad(0); }
+    close(c); return NULL;
+}
 static void timeouts(int c, int s) { struct timeval tv = {.tv_sec = s}; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); }
 static void greet(int c) {
     hello_msg h; char *env = NULL; int one = 1;
@@ -248,7 +266,7 @@ static void greet(int c) {
     free(env);
     hello_ack a = {.ok = (uint32_t)ok, .run = g_run};
     if (!send_all(c, &a, sizeof a) || !ok) { close(c); return; }
-    if (h.kind == 1) { pthread_t t; if (pthread_create(&t, NULL, log_sender, (void *)(intptr_t)c)) close(c); else pthread_detach(t); return; }
+    if (h.kind) { pthread_t t; if (pthread_create(&t, NULL, h.kind == 1 ? log_sender : pad_receiver, (void *)(intptr_t)c)) close(c); else pthread_detach(t); return; }
     timeouts(c, 20); conn_put(c, 1);
 }
 static int listen_on(int port) {

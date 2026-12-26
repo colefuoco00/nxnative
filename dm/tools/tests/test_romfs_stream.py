@@ -30,6 +30,13 @@ def image(path, sizes, seed):   # a small DMROMFS1 image: one folder of files wi
         f.seek(0); f.write(b'DMROMFS1' + struct.pack('<3Q', at, len(index), len(sizes) + 1))
 
 
+class Pad:   # A and the left trigger with the stick up for a second, then the controller is unplugged
+    def __init__(self): self.t = None
+    def read(self):
+        self.t = self.t or time.monotonic()
+        return stream_server.pad_message(0x1000, 200, 0, (0, 32767, 0, 0)) if time.monotonic() - self.t < 1 else stream_server.PAD.pack(0, 0, 0, 0, 0, 0)
+
+
 def free_port():
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 
@@ -48,7 +55,7 @@ class RomfsStream(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr); return exe
 
     def server(self, mb, game='game.img', drop=0):
-        sv = stream_server.Server([str(self.d / game), str(self.d / 'shaders.img')], f'DM_STREAM_MB={mb}\nDM_STREAM_TEST=a=b\nPATH_FROM_SERVER=1', str(self.d / 'logs'), ('127.0.0.1', self.port), self.said.append)
+        sv = stream_server.Server([str(self.d / game), str(self.d / 'shaders.img')], f'DM_STREAM_MB={mb}\nDM_STREAM_TEST=a=b\nPATH_FROM_SERVER=1', str(self.d / 'logs'), ('127.0.0.1', self.port), self.said.append, Pad())
         sv.drop_every = drop; sv.start(); self.addCleanup(sv.stop.set); return sv
 
     def run_phone(self, exe, seconds, game='game.img'):
@@ -83,6 +90,11 @@ class RomfsStream(unittest.TestCase):
 
 
 class ServerFiles(unittest.TestCase):
+    def test_buttons_by_position(self):
+        u = stream_server.PAD.unpack
+        self.assertEqual(u(stream_server.pad_message(0x1000 | 0x8000 | 0x10, 0, 255, (-32768, 5, 0, 0))), (1, 1 << 1 | 1 << 2 | 1 << 10 | 1 << 9, -32767, 5, 0, 0))
+        self.assertEqual(sorted(stream_server.XINPUT.values()), sorted(1 << i for i in range(16) if i not in (8, 9)))
+
     def test_image_id(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, 'a.img'); image(p, [1000, 5], 4); size, i = stream_server.image_id(p)
