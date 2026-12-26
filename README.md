@@ -4,7 +4,43 @@ Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs,
 
 It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.
 
-[Games](#games) · [Community front ends](#community-front-ends) · [Requirements](#requirements) · [How to play](#how-to-play) · [Discussions](#discussions) · [For developers](#for-developers)
+[This fork](#this-fork-ocarina-of-time-on-an-iphone) · [Games](#games) · [Community front ends](#community-front-ends) · [Requirements](#requirements) · [How to play](#how-to-play) · [Discussions](#discussions) · [For developers](#for-developers)
+
+## This fork: Ocarina of Time on an iPhone
+
+This is [nxnative](https://github.com/seedds/nxnative) by way of the [HookLink branch](HOOKLINK.md), tuned for one game on one phone: *The Legend of Zelda: Ocarina of Time* (Nintendo Switch 2 Edition) on an iPhone 17 Pro. It draws a steady 30 frames a second and shows 60 with Apple's frame generation. The work is on the `smooth` branch.
+
+### How it runs
+
+Three play sessions on an iPhone 17 Pro on 2026-12-26, handheld, 3D views at half size, counted by the app's own log:
+
+| Session | Frames drawn | Dropped |
+|---|---|---|
+| 30 fps, most graphics pipelines still built while playing | 41,281 | 1,072 (2.6 %) |
+| 30 fps, pipelines prepared before the first frame | 31,787 | 13 (0.04 %) |
+| 30 fps drawn, 60 shown with frame generation | 26,986 | 12 (0.04 %) |
+
+- With frame generation a drawn picture typically reached the screen 78 ms after the game made it (62 to 82), against 100 ms (96 to 131) at 30 fps without it.
+- iOS reported a thermal state of 1 at most (fair, on a scale of 0 to 3) in the frame generation session. The other two, which also built pipelines, reached 2.
+- All three rows are this fork: they show what preparing the pipelines does. Plain nxnative and HookLink were not measured on this phone.
+- The sessions took their own routes through the early game (Kokiri Forest, the Great Deku Tree) and include time standing still. Later areas and other iPhones are not tested yet.
+- They ran a [test build](dm/ios/tools/stream_server.py) that reads the game's files from a computer over USB. A complete app from this branch has not been played on a phone yet.
+
+### What it adds over nxnative and HookLink
+
+- **Far fewer stutters in new places.** The first 17,163 rows of the game's pipeline list are built before the first frame and stay in memory (about 1.1 GB on that phone). They include 4,008 that enemies, foliage, shadows and the first area still built while playing. A pipeline that is still missing holds a frame for 12 ms at most; the object then appears a moment later.
+- **No long freeze when pipelines are saved.** Writing 2,000 new pipelines to storage stopped the game for 22 s at a lake. The write now waits for a pause in the game. Not confirmed on a phone yet.
+- **Full game speed through a slow stretch.** The game's step follows the measured frame time down to 10 fps, and short stalls are made up, where it used to turn into slow motion. Not confirmed on a phone yet.
+- **Frame generation that gives way.** While frames keep dropping its pictures get smaller before it stops, and a few late frames during a load no longer count.
+- **Lighter area loads.** Texture levels that are never drawn are no longer read from storage, and a frame's stand-in textures stop after 4 ms.
+- **Handheld on a TV.** Showing the game on a TV no longer switches it to the heavier docked mode (Docked on a TV, in the launcher).
+- **iPhone defaults for this game.** 30 fps with frame generation, half-size 3D views, half-size shadow maps, 4x texture filtering and one Metal queue. All but the last two are launcher settings.
+- **A test build over USB** that leaves the game's files on a computer, takes its settings and controller, and sends the log back live.
+- **Two open nxnative pull requests:** snapshot pacing ([#4476](https://github.com/seedds/nxnative/pull/4476)) and segment cuts ([#4478](https://github.com/seedds/nxnative/pull/4478)) by Senooy; and [#4468](https://github.com/seedds/nxnative/pull/4468) by UserDerezzed, a scheduler lock change that nxnative closed without merging.
+
+The first start is long: it built 12,473 pipelines in 13.5 minutes on that phone, and the finished set took 3.8 GB of storage. Later starts reuse it.
+
+Frame generation, the steady 30 fps and the MetalFX upscaler come from cheemu21's [kid-with-sword-remake](https://github.com/cheemu21/kid-with-sword-remake) through HookLink, whose own changes and credits are in [HOOKLINK.md](HOOKLINK.md). Everything below is nxnative's own README.
 
 ## Games
 

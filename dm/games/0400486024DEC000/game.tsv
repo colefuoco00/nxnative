@@ -103,7 +103,7 @@ potato	DM_RENDER_SCALE=0.25,DM_FRAMEGEN_SCALE=0.5,DM_PSO_WARM_ONLY=1,DM_NVN_ALIA
 # texture filtering at most 4x (L9.2: less GPU work a frame). An iPhone 17 Pro ran them at a steady 30 fps. A player build drops the last two from an env file, so they live here
 # A TV leaves the console mode alone: docked, an iPhone 17 Pro drew 1164x655 at render scale 0.45 against 864x486 handheld, and ran much slower
 # A first start is handheld at 30 fps with frame generation (60 shown) and render scale 0.5 (render_scale_default). Measured on an iPhone 17 Pro, 2026-12-26: 12 of 26,986 frames dropped,
-# a drawn picture on the screen 62 to 79 ms after the game made it, sooner than with the steady 30 alone (96 to 130)
+# a drawn picture on the screen 78 ms after the game made it (median), sooner than with the steady 30 alone (100)
 # DM_PSO_KEEP is the count in the first line of pso_manifest.tsv.gz: those rows are built before the first frame and stay in memory (1.1 GB there). DM_PSO_NOWAIT_MS=12: a frame waits
 # that long for a pipeline still missing, then leaves the draw out until it is built, where the default 50 is a frame and a half
 # DM_RT_RECOVER stays off: DM_FRAME_WG, which also asks iOS for the fast cores, made this phone's GPU take 2 to 3 times as long, and a trial watches only the CPU's clock
