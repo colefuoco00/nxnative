@@ -53,11 +53,11 @@
 
 // Frame time for a game that steps by it (Ocarina of Time's patches.py): the mean of the last NVN_FDELTA_N present intervals in seconds, or 0 at the target rate. The result stops at
 // NVN_FDELTA_MAX_MS (10 fps; the caller may set another in max_ms), and a stall counts at most 2.5 times that, what NVN_FDELTA_N steps of it make up at 30 fps, so a load does not
-// jump the game forward; under 1.1 frames the game's own fixed step is smoother than a noisy measured one. The limits were 66.7 ms (15 fps) and 100 ms: below 15 fps the game played in
+// jump the game forward; under 1.1 times the hold (the caller's, 1/60 s when it sets none) the host's own step is smoother than a noisy measured one. The limits were 66.7 ms (15 fps) and 100 ms: below 15 fps the game played in
 // slow motion, and of a 250 ms hitch 183 ms were never made up (Ocarina of Time on an iPhone 17 Pro building pipelines in play: 111.2 s of play moved the game by 106.5 s, by these limits 109.3)
 #define NVN_FDELTA_N 8
 #define NVN_FDELTA_MAX_MS 100.0
-typedef struct { uint64_t last; double t[NVN_FDELTA_N]; int n, i; double max_ms; } nvn_fdelta;   // max_ms: 0 = NVN_FDELTA_MAX_MS
+typedef struct { uint64_t last; double t[NVN_FDELTA_N]; int n, i; double max_ms, hold; } nvn_fdelta;   // max_ms: 0 = NVN_FDELTA_MAX_MS; hold: seconds the host holds a frame, 0 = 1/60
 static inline float nvn_fdelta_next(nvn_fdelta *f, uint64_t now_ns) {
     uint64_t was = f->last; f->last = now_ns;
     if (!was) return 0;
@@ -66,7 +66,7 @@ static inline float nvn_fdelta_next(nvn_fdelta *f, uint64_t now_ns) {
     f->t[f->i] = s > stall ? stall : s; f->i = (f->i + 1) % NVN_FDELTA_N; if (f->n < NVN_FDELTA_N) f->n++;
     for (int i = 0; i < f->n; i++) sum += f->t[i];
     double mean = sum / f->n;
-    return mean * 60 < 1.1 ? 0.0f : (float)fmin(mean, top);
+    return mean < 1.1 * (f->hold > 0 ? f->hold : 1.0 / 60) ? 0.0f : (float)fmin(mean, top);
 }
 
 #define FSTEP_MAX 3           // the largest step: both games' own interval logic uses 1–3 (BotW clamps to [2, 3], TOTK picks 2 or 3), so their integer readers never see 4

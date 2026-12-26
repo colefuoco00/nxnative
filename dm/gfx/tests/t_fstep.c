@@ -718,6 +718,17 @@ int main(void) {
         run_floor(&m, &f, &t, &floor, 120, 0.5, 1, 3, 1); run_floor(&m, &f, &t, &floor, 1, 3.0, 1, 3, 1); run_floor(&m, &f, &t, &floor, 120, 0.5, 1, 3, 1);
         snprintf(b, sizeof b, "frame time floor: a 50 ms hitch at 60 fps leaves the game %.2f vsyncs ahead (debt %.2f)", m.game - m.real, m.s.debt);
         check(m.game - m.real < 1.6 && m.game - m.real > -0.01, b);
+        // The 30 fps cap without payback (DM_FRAME_MODE 1 and 2) in ticks of 1/120 s: the step alone while frames hold 30, however noisy, and real time when they do not
+        static const double w30[] = {4, 4.8, 6, 8, 11.5};
+        for (unsigned i = 0; i < sizeof w30 / sizeof *w30; i++) {
+            nvn_fstep s = {0}; s.per_vsync = 2; s.t120 = 1; s.nopay = 1; nvn_fdelta g = {.hold = 4.0 / 120}; uint64_t at = 1000; double real = 0, game = 0, fl = 0; int step = 4, odd = 0;
+            for (int j = 0; j < 1800; j++) {
+                double shown = w30[i] + (j % 2 ? 0.12 : -0.12); real += shown; game += fl > step ? fl : step; if (i == 0 && fl > 0) odd++;
+                fl = 120.0 * nvn_fdelta_next(&g, at += (uint64_t)(shown * 1e9 / 120)); step = nvn_fstep_next(&s, shown, shown, 4, 4, 0, 0); if (step != 4) odd++;
+                nvn_fstep_moved(&s, fl > step ? fl : step);
+            }
+            snprintf(b, sizeof b, "30 fps cap, frames of %.1f ms: game time %.3f of real time, %d steps not the hold's", w30[i] / 0.12, game / real, odd); check(fabs(game / real - 1) < 0.005 && !odd, b);
+        }
     }
     {   // the frame time a game steps by (nvn_fdelta_next)
         nvn_fdelta f = {0}; uint64_t t = 1000; float v = 1;
@@ -730,7 +741,7 @@ int main(void) {
         check(fabsf(v - 0.075f) < 0.0001f, "frame time: a 2 s stall counts 0.25 s in the mean");
         for (int i = 0; i < 20; i++) v = nvn_fdelta_next(&f, t += 200000000);
         check(fabsf(v - 0.1f) < 0.0001f, "frame time: stops at 100 ms");
-        nvn_fdelta g = {0}; double real = 0, game = 0; t = 1000;   // a 250 ms hitch at 30 fps is made up within the frames that hold it in the mean
+        nvn_fdelta g = {.hold = 1.0 / 30}; double real = 0, game = 0; t = 1000;   // a 250 ms hitch at 30 fps is made up within the frames that hold it in the mean
         for (int i = 0; i < 40; i++) { double d = i == 20 ? 0.25 : 1.0 / 30; float x = nvn_fdelta_next(&g, t += (uint64_t)(d * 1e9)); if (i) { real += d; game += fmax(x, 1.0 / 30); } }
         check(fabs(game - real) < 0.002, "frame time: a 250 ms hitch at 30 fps is made up");
         nvn_fdelta o = {.max_ms = 4000.0 / 60}; t = 1000;

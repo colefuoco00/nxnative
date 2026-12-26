@@ -93,10 +93,16 @@ class XInput:
         return pad_message(self.state.buttons, self.state.lt, self.state.rt, self.state.axes)
 
 
+def switches(path):
+    if not path: return ''
+    with open(path, encoding='utf-8') as f: return '\n'.join(x.strip() for x in f if x.strip() and not x.startswith('#'))
+
+
 class Server:
-    def __init__(self, files, env='', logs='.', tcp=None, say=print, pad=None):
+    def __init__(self, files, env='', logs='.', tcp=None, say=print, pad=None, env_file=None):
         self.files, self.logs, self.tcp, self.say, self.pad_reader = files, logs, tcp, say, pad
-        self.env = env.encode(); self.ids = [image_id(p) for p in files]
+        self.env, self.env_file = env.encode(), env_file   # env_file: read again for every connection, so a change holds from the app's next start
+        self.ids = [image_id(p) for p in files]
         self.lock, self.stop = threading.Lock(), threading.Event()
         self.up = self.sent = self.requests = 0; self.drop_every = 0   # drop_every: the tests' unplugged cable
 
@@ -106,8 +112,8 @@ class Server:
         if not s: return None, 0
         try:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) if s.family != getattr(socket, 'AF_UNIX', None) else None
-            s.settimeout(15)
-            s.sendall(HELLO.pack(b'DMSTRM1\0', kind, len(self.env), *(i[0] for i in self.ids), *(i[1] for i in self.ids)) + self.env)
+            s.settimeout(15); env = switches(self.env_file).encode() if self.env_file else self.env
+            s.sendall(HELLO.pack(b'DMSTRM1\0', kind, len(env), *(i[0] for i in self.ids), *(i[1] for i in self.ids)) + env)
             ok, _, run = ACK.unpack(recv_exact(s, ACK.size))
             if not ok: self.say('The app on the phone has other game files open. Close it and open it again.'); s.close(); return None, 0
             s.settimeout(None)
@@ -175,13 +181,11 @@ class Server:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     ap.add_argument('--romfs', required=True); ap.add_argument('--shaders', required=True)
-    ap.add_argument('--env', help='a file of switches for the run, one KEY=VALUE per line'); ap.add_argument('--logs', default='.'); ap.add_argument('--tcp')
-    a = ap.parse_args(); env = ''
-    if a.env:
-        with open(a.env, encoding='utf-8') as f: env = '\n'.join(x.strip() for x in f if x.strip() and not x.startswith('#'))
+    ap.add_argument('--env', help='a file of switches for the run, one KEY=VALUE per line; read again each time the app starts'); ap.add_argument('--logs', default='.'); ap.add_argument('--tcp')
+    a = ap.parse_args(); switches(a.env)   # a file that is not there is said now
     os.makedirs(a.logs, exist_ok=True)
     tcp = (a.tcp.rsplit(':', 1)[0], int(a.tcp.rsplit(':', 1)[1])) if a.tcp else None
-    sv = Server([a.romfs, a.shaders], env, a.logs, tcp, pad=XInput() if sys.platform == 'win32' else None); sv.start()
+    sv = Server([a.romfs, a.shaders], logs=a.logs, tcp=tcp, pad=XInput() if sys.platform == 'win32' else None, env_file=a.env); sv.start()
     print('Ready. Open the test app on the phone. Ctrl+C here ends it.', flush=True)
     last = -1
     try:

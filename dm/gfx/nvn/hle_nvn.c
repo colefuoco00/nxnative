@@ -4357,7 +4357,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         static int on = -1; static nvn_fdelta fd;
         if (on < 0) { const char *e = getenv("DM_FRAME_DELTA"); on = !e || strcmp(e, "0"); const char *m = getenv("DM_FRAME_DELTA_MAX_MS"); double ms = m && *m ? atof(m) : 0; fd.max_ms = ms >= 34 && ms <= 200 ? ms : NVN_FDELTA_MAX_MS;
             LOG("[nvn] game step from the measured frame time: %s, %.0f ms at most", on ? "on" : "off (DM_FRAME_DELTA=0)", fd.max_ms); }
-        if (on) { float s = nvn_fdelta_next(&fd, now_ns()); uint32_t b; memcpy(&b, &s, sizeof b); __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_FT_OFF), b, __ATOMIC_RELAXED); }
+        if (on) { fd.hold = g_fs.k > 0 ? (double)g_fs.k / fstep_hz() : 0; float s = nvn_fdelta_next(&fd, now_ns()); uint32_t b; memcpy(&b, &s, sizeof b); __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_FT_OFF), b, __ATOMIC_RELAXED); }
     }
     int c = fps_step_cap();
     if (dm_fps_state) { static int was; if (c != was) { char why[64] = ""; if (movie) snprintf(why, sizeof why, " (a movie of %d pictures a second)", movie); else if (c == 30 && was > 30 && thermal_capped()) snprintf(why, sizeof why, " (thermal state serious)");

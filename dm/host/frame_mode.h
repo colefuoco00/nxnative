@@ -1,6 +1,7 @@
 // HookLink: the launcher's Frame rate mode (DM_FRAME_MODE), one choice that sets the switches a mode needs before the host reads them. Called by the front end once the
 // launcher's choices are in the environment (front_ios.m startGame). 0 or unset: the app's own settings, as HookLink 1.7 ran (60 fps, frames shown as they come).
-//   1  30 fps, steady: the 30 fps cap held, one calc a drawn frame (no measured frame time, no payback steps), present snapshots (cheemu21's V17; Tyuv97G's iPhone 17 Pro runs)
+//   1  30 fps, steady: the 30 fps cap held, one calc a drawn frame (no payback steps), present snapshots (cheemu21's V17; Tyuv97G's iPhone 17 Pro runs). The measured frame time counts
+//      once frames average 1.1 times the hold (nvn_fdelta_next): off, as before, any place that ran under 30 fps and every hitch played in slow motion (an iPhone 17 Pro, issue 1375's kind)
 //   2  30 fps + frame generation: mode 1 with MetalFX's interpolated frame between presents, shown at 60 (cheemu21's X9)
 //   3  60 fps + frame generation: 60 fps with an interpolated frame between presents on a 120 Hz screen (nvn_mtl.m link_sync); a 60 Hz screen shows plain 60
 //   4  40 fps (HookLink X4): the cap held at 40, each frame three ticks of a 120 Hz screen (25 ms; nxnative main's FRAME_STEP_120); a 60 Hz screen or Low Power Mode holds 30 (hle_nvn.c). With present
@@ -21,8 +22,8 @@ static inline void dm_frame_mode_apply(void) {
     static const char *const names[5] = { "", "30 fps, steady", "30 fps + frame generation (shown at 60)", "60 fps + frame generation (shown at 120)", "40 fps (a 120 Hz screen)" };
     static const char *const set[5][7][2] = {
         {{0}},
-        {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "0"}, {"DM_PRESENT_SNAP", "2"}, {"DM_FRAMEGEN", "0"}, {0}},
-        {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "0"}, {"DM_PRESENT_SNAP", "3"}, {"DM_FRAMEGEN", "1"}, {0}},
+        {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "1"}, {"DM_PRESENT_SNAP", "2"}, {"DM_FRAMEGEN", "0"}, {0}},
+        {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "1"}, {"DM_PRESENT_SNAP", "3"}, {"DM_FRAMEGEN", "1"}, {0}},
         {{"DM_FPS_TARGET", "60"}, {"DM_PRESENT_SNAP", "3"}, {"DM_FRAMEGEN", "1"}, {0}},
         {{"DM_FPS_TARGET", "40"}, {"DM_FPS_HOLD", "on"}, {"DM_PRESENT_SNAP", "2"}, {"DM_FRAMEGEN", "0"}, {0}},
     };
