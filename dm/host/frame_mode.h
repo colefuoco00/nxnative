@@ -3,7 +3,8 @@
 //   1  30 fps, steady: the 30 fps cap held, one calc a drawn frame (no measured frame time, no payback steps), present snapshots (cheemu21's V17; Tyuv97G's iPhone 17 Pro runs)
 //   2  30 fps + frame generation: mode 1 with MetalFX's interpolated frame between presents, shown at 60 (cheemu21's X9)
 //   3  60 fps + frame generation: 60 fps with an interpolated frame between presents on a 120 Hz screen (nvn_mtl.m link_sync); a 60 Hz screen shows plain 60
-//   4  40 fps (HookLink X4): the cap held at 40, each frame three ticks of a 120 Hz screen (25 ms; nxnative main's FRAME_STEP_120); a 60 Hz screen or Low Power Mode holds 30 (hle_nvn.c)
+//   4  40 fps (HookLink X4): the cap held at 40, each frame three ticks of a 120 Hz screen (25 ms; nxnative main's FRAME_STEP_120); a 60 Hz screen or Low Power Mode holds 30 (hle_nvn.c). With present
+//      snapshots as mode 1: without them the game's CPU work waits for the screen to let go of its texture and runs after the GPU's instead of beside it, which 25 ms has no room for
 // A mode is the player's explicit choice, so it replaces what an env file set for these switches, and says so in the log.
 #pragma once
 #include <stdio.h>
@@ -23,7 +24,7 @@ static inline void dm_frame_mode_apply(void) {
         {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "0"}, {"DM_PRESENT_SNAP", "2"}, {"DM_FRAMEGEN", "0"}, {0}},
         {{"DM_FPS_TARGET", "30"}, {"DM_FPS_HOLD", "on"}, {"DM_FPS_PAYBACK", "off"}, {"DM_FRAME_DELTA", "0"}, {"DM_PRESENT_SNAP", "3"}, {"DM_FRAMEGEN", "1"}, {0}},
         {{"DM_FPS_TARGET", "60"}, {"DM_PRESENT_SNAP", "3"}, {"DM_FRAMEGEN", "1"}, {0}},
-        {{"DM_FPS_TARGET", "40"}, {"DM_FPS_HOLD", "on"}, {"DM_FRAMEGEN", "0"}, {0}},
+        {{"DM_FPS_TARGET", "40"}, {"DM_FPS_HOLD", "on"}, {"DM_PRESENT_SNAP", "2"}, {"DM_FRAMEGEN", "0"}, {0}},
     };
     fprintf(stderr, "frame rate mode %d: %s (DM_FRAME_MODE)\n", m, names[m]);
     for (int i = 0; i < 7 && set[m][i][0]; i++) {
