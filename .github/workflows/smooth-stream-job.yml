@@ -1,0 +1,55 @@
+# One attempt at the streamed game files' test and the pipeline archive's (called by smooth-stream.yml)
+name: smooth-stream-job
+
+on:
+  workflow_call:
+    outputs:
+      ran:
+        value: ${{ jobs.stream.outputs.ran }}
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  GAME: 0400486024DEC000
+
+jobs:
+  stream:
+    name: Streamed game files and the pipeline archive
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    steps:
+      - id: ran   # a runner took the job: smooth-stream.yml does not ask for another
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Streamed game files (dm/tools/tests/test_romfs_stream.py)
+        run: |
+          set -o pipefail
+          python3 dm/tools/tests/test_romfs_stream.py -v 2>&1 | tee stream.log
+          ! grep -q skipped stream.log
+      - name: Declare the MetalFX properties the macOS 26 SDK lacks (dm/gfx/tests/sdk26_metalfx.h)
+        if: ${{ !cancelled() }}
+        run: |
+          perl -0pi -e 's|(#import <MetalFX/MetalFX.h>[^\n]*\n)|$1#import "../tests/sdk26_metalfx.h"\n|' dm/gfx/nvn/nvn_mtl.m
+      - name: Build the pipeline archive's test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          make -C dm/gfx/tests GAME="$GAME" -j3 DEBUG= t_pso_archive 2>&1 | tee build.log
+      - name: Pipeline archive, saves put off during play (needs a GPU with Metal 4)
+        if: ${{ !cancelled() }}
+        run: |
+          cd dm/gfx/tests; bad=0
+          for m in --active-flush --batch-wave; do
+            ./t_pso_archive $m > a.log 2>&1 || bad=1
+            grep -v '^$' a.log | tail -25 | while IFS= read -r l; do echo "::notice::$m $l"; done
+          done
+          exit $bad
+      - name: The end of a failed log, as annotations
+        if: failure()
+        run: for f in stream.log build.log; do [ -f $f ] && grep -v '^$' $f | grep -E "error|FAIL|Error|Traceback|assert" | tail -15 | while IFS= read -r l; do echo "::error::$l"; done; done; true

@@ -1,4 +1,4 @@
-# The streamed game files' test alone (dm/tools/tests/test_romfs_stream.py), on any Mac: smooth-macos26.yml runs the host's C tests, not dm/tools/tests. git push fork phone-test:smooth-stream starts it
+# The streamed game files' test and the pipeline archive's, which smooth-macos26.yml does not run: git push fork phone-test:smooth-stream starts it. An attempt no runner takes within 15 minutes is dropped, so it asks again, up to 8 times.
 name: smooth-stream
 
 on:
@@ -14,23 +14,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  stream:
-    name: Streamed game files
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-15]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test
-        run: |
-          set -o pipefail
-          python3 dm/tools/tests/test_romfs_stream.py -v 2>&1 | tee stream.log
-          ! grep -q skipped stream.log
-      - name: The end of a failed log, as annotations
-        if: failure()
-        run: tail -c 6000 stream.log | grep -v '^$' | tail -40 | while IFS= read -r l; do echo "::error::$l"; done
+  try-1:
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-2:
+    needs: [try-1]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-3:
+    needs: [try-1, try-2]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-4:
+    needs: [try-1, try-2, try-3]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran || needs.try-3.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-5:
+    needs: [try-1, try-2, try-3, try-4]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran || needs.try-3.outputs.ran || needs.try-4.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-6:
+    needs: [try-1, try-2, try-3, try-4, try-5]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran || needs.try-3.outputs.ran || needs.try-4.outputs.ran || needs.try-5.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-7:
+    needs: [try-1, try-2, try-3, try-4, try-5, try-6]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran || needs.try-3.outputs.ran || needs.try-4.outputs.ran || needs.try-5.outputs.ran || needs.try-6.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml
+  try-8:
+    needs: [try-1, try-2, try-3, try-4, try-5, try-6, try-7]
+    if: ${{ !cancelled() && !(needs.try-1.outputs.ran || needs.try-2.outputs.ran || needs.try-3.outputs.ran || needs.try-4.outputs.ran || needs.try-5.outputs.ran || needs.try-6.outputs.ran || needs.try-7.outputs.ran) }}
+    uses: ./.github/workflows/smooth-stream-job.yml

@@ -21737,6 +21737,22 @@ static _Atomic int g_arch_batching;             // > 0 during bulk prebuild / pr
 static _Atomic uint64_t g_arch_flush_gen;       // bumped on every non-batchable flush so no period stays parked across a flush barrier
 static NSMutableArray<ArchEpoch *> *g_arch_batch;   // completed periods waiting for a wave write (accessed only on g_arch_q)
 static int arch_batch_limit(void) { return g_arch_ser_batch > 1 ? g_arch_ser_batch : 1; }
+// A period handed over while the game plays in a window is not written then: the write holds every compile back until it is done (ser_begin), and a draw or dispatch that needs one
+// holds the game. Ocarina of Time on an iPhone 17 Pro, first visit to a lake: the 2,000th capture's write took 21.8 s (356 MB) and the game stood still for 22.5 s in the compute
+// pipeline it waited for. The timer's flushes already wait for a pause in presenting (arch_recent_present); a full period, a failed one and the prewarm's end now do as well: the
+// period stays in g_arch_batch, its captures in memory, until the timer finds the game paused, the app goes to the background or the run ends. At most ARCH_HELD_MAX of them (about
+// 0.5 GB each there), one where memory is short: from then on nothing is captured until they are written, and what is built meanwhile is built again at a later start
+enum { ARCH_HELD_MAX = 2 };
+static const uint64_t ARCH_HELD_MIN_FREE = 1536ull << 20;
+static _Atomic int g_arch_held, g_arch_held_full;   // periods kept during play; captures stopped until they are written
+static int arch_in_play(void) { return !g_pre_tool && mtl_has_window() && arch_recent_present(); }
+static int arch_held_short(void) {   // no room to keep a second period
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    uint64_t left = os_proc_available_memory(); return left && left < ARCH_HELD_MIN_FREE;
+#else
+    return 0;
+#endif
+}
 // A run file's size tier from its name, <seq>-<count>.mtl4a: 0 under PSO_ARCH_COMPACT pipelines, each next PSO_ARCH_COMPACT times larger; 8, in none, for a full period's file. One
 // named before (<seq>.mtl4a), or with a count that is not all digits, counts as the largest tier below a full period, so an earlier compaction's files stay until that tier fills
 static int arch_tier(NSString *path) {
@@ -21845,7 +21861,7 @@ static void arch_sweep(void) {
                       low_run.count ? [NSString stringWithFormat:@"; %lu scheduled for compaction at the next start", (unsigned long)low_run.count].UTF8String : "");
 }
 static _Atomic int g_arch_cap_off;   // capturing failed in a period that held nothing yet: the store was not full, so no more captures this run (arch_cap_failed)
-static int arch_capturing(void) { return g_arch_cap && !atomic_load_explicit(&g_arch_cap_off, memory_order_relaxed); }
+static int arch_capturing(void) { return g_arch_cap && !atomic_load_explicit(&g_arch_cap_off, memory_order_relaxed) && !atomic_load_explicit(&g_arch_held_full, memory_order_relaxed); }
 static void arch_flush_from(ArchEpoch *only);
 static void arch_flush_full(ArchEpoch *only);
 static void arch_at_exit(void);
@@ -22322,7 +22338,7 @@ static void pso4_init_once(void) {
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
         if (g_arch_dir) {
-            g_arch_q = dispatch_queue_create("dm.nvn.pso-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+            g_arch_q = dispatch_queue_create("dm.nvn.pso-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));   // not UTILITY: compiles, and the game with them, wait for a write (ser_begin), which must not run on the efficiency cores
             g_arch_pending = dispatch_group_create();
             NSString *gd = nvn_gpuarchiver_app_dir();
             if (gd) {   // before the first serializer (ep_new below): this run's folder is never among them
@@ -22568,9 +22584,12 @@ static void arch_finish_epoch(ArchEpoch *ep) {
     if (ep->compacting && atomic_fetch_sub(&g_compact_periods, 1) == 1 && atomic_load(&g_compact_closed)) arch_compact_finish();   // the compaction's last period to be written
     dispatch_group_leave(g_arch_pending);
 }
-static void arch_write_batch(int gate_held) {
+static void arch_note_new(void);
+static void arch_write_wave(int gate_held) {
     if (!g_arch_batch.count) { if (gate_held) ser_end(); return; }
-    NSArray<ArchEpoch *> *batch = [g_arch_batch copy]; [g_arch_batch removeAllObjects];
+    // where waves are off (iOS: memory), periods kept during play are written one by one, and the compiles held back run between two of them
+    NSRange r = NSMakeRange(0, arch_batch_limit() > 1 ? g_arch_batch.count : 1);
+    NSArray<ArchEpoch *> *batch = [g_arch_batch subarrayWithRange:r]; [g_arch_batch removeObjectsInRange:r];
     NSMutableArray<ArchEpoch *> *live = [NSMutableArray arrayWithCapacity:batch.count];
     for (ArchEpoch *ep in batch) {
         if (atomic_load(&ep->n)) [live addObject:ep];
@@ -22661,7 +22680,20 @@ static void arch_write_batch(int gate_held) {
         MLOG("pipeline archive: wave of %d/%lu files (%d pipelines, %.1f MB) serialized in parallel in %.0f ms",
              wave_ok, (unsigned long)nw, wave_n, wave_bytes / 1048576.0, ser_ns / 1e6);
 }
-static void arch_enqueue_epoch(ArchEpoch *ep, int batchable, uint64_t handover_gen) {
+// What waits in g_arch_batch, on g_arch_q. ARCH_DRAIN_QUIET: nothing while the game plays. ARCH_DRAIN_AWAY (the app went to the background): until the game presents again, so a
+// player who comes back waits for one period's write at most. ARCH_DRAIN_ALL: every one. gate_held: the caller holds ser_try_begin's gate for the first wave
+enum ArchDrain { ARCH_DRAIN_QUIET, ARCH_DRAIN_AWAY, ARCH_DRAIN_ALL };
+static void arch_write_batch(int gate_held, enum ArchDrain how) {
+    uint64_t seen = atomic_load(&dm_present_ns);
+    do {
+        if (!gate_held && how == ARCH_DRAIN_QUIET && arch_in_play()) break;
+        arch_write_wave(gate_held); gate_held = 0;
+    } while (g_arch_batch.count && !(how == ARCH_DRAIN_AWAY && atomic_load(&dm_present_ns) != seen && arch_in_play()));
+    int left = (int)g_arch_batch.count;
+    if (left < atomic_load(&g_arch_held)) { atomic_store(&g_arch_held, left); atomic_store(&g_arch_held_full, 0); }
+    if (atomic_load(&g_arch_held)) arch_note_new();   // the timer writes the rest once the game pauses
+}
+static void arch_enqueue_epoch(ArchEpoch *ep, int batchable, int now, uint64_t handover_gen) {
     ep->comp = nil;   // detached and busy drained: release compiler before waiting in a batch
     if (!g_arch_batch) g_arch_batch = [NSMutableArray array];
     [g_arch_batch addObject:ep];
@@ -22669,14 +22701,23 @@ static void arch_enqueue_epoch(ArchEpoch *ep, int batchable, uint64_t handover_g
     int hold = batchable && !stale && atomic_load(&ep->n) > 0 && atomic_load(&g_arch_batching) > 0 &&
                arch_batch_limit() > 1 && atomic_load(&g_arch_flush_gen) == handover_gen &&
                (int)g_arch_batch.count < arch_batch_limit();
-    if (!hold) arch_write_batch(0);
+    if (hold) return;
+    int dead = atomic_load(&ep->crashed) || ep->deaths != atomic_load(&g_arch_deaths);   // not written at all: nothing to put off
+    if (!now && !dead && atomic_load(&ep->n) > 0 && atomic_load(&g_arch_flush_gen) == handover_gen && arch_in_play()) {
+        int held = (int)g_arch_batch.count, full = held >= ARCH_HELD_MAX || arch_held_short();
+        atomic_store(&g_arch_held, held); atomic_store(&g_arch_held_full, full);
+        MLOG("pipeline archive: %d pipelines wait for a pause in the game to be written (%d such periods%s)", atomic_load(&ep->n), held, full ? "; no more captures until then" : "");
+        arch_note_new();
+        return;
+    }
+    arch_write_batch(0, now ? ARCH_DRAIN_AWAY : ARCH_DRAIN_ALL);
 }
-static void arch_batch_drain(void) {
-    atomic_fetch_add(&g_arch_flush_gen, 1);
-    if (g_arch_q) dispatch_async(g_arch_q, ^{ @autoreleasepool { arch_write_batch(0); } });
+static void arch_batch_drain(enum ArchDrain how) {
+    if (how != ARCH_DRAIN_QUIET) atomic_fetch_add(&g_arch_flush_gen, 1);
+    if (g_arch_q) dispatch_async(g_arch_q, ^{ @autoreleasepool { arch_write_batch(0, how); } });
 }
 static void arch_batch_begin(void) { atomic_fetch_add(&g_arch_batching, 1); }
-static void arch_batch_end(void) { if (atomic_fetch_sub(&g_arch_batching, 1) == 1) arch_batch_drain(); }
+static void arch_batch_end(void) { if (atomic_fetch_sub(&g_arch_batching, 1) == 1) arch_batch_drain(ARCH_DRAIN_ALL); }
 // A flush: the compiles from here on capture into a new period, and the current one is written once its compiles have returned. Except for the windowed timer on g_arch_q, a flush
 // returns at once on any thread; a compile that
 // does not return holds back only its own period's file. only: hand over that period alone, and only while it is the current one (a full period, a failed capture); those go
@@ -22699,7 +22740,8 @@ static int arch_warm_flush_due(void) {
 enum ArchFlush { ARCH_FLUSH_NORMAL, ARCH_FLUSH_NOW, ARCH_FLUSH_TIMER, ARCH_FLUSH_FULL };
 // Returns 1 when a windowed timer needs to try again. The timer claims the Metal serialization gate before detaching the period and writes it on this queue right away.
 static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
-    int warm_due = 0, batchable = mode == ARCH_FLUSH_FULL;
+    int warm_due = 0, batchable = mode == ARCH_FLUSH_FULL, now = mode == ARCH_FLUSH_NOW;
+    const enum ArchDrain drain = now ? ARCH_DRAIN_AWAY : ARCH_DRAIN_QUIET;
     // Bulk prebuild and prepare waves (g_pre_tool, prepare_prebuild, warm_prepare) write full ARCH_PERIOD_MAX periods in parallel waves and drain the remainder at each pass's end.
     // The 10 s idle-play timer armed by pso_build_ex and arch_harvest must not cut partial files or bump g_arch_flush_gen during those passes (otherwise pre_warm_lists leaves
     // dozens of partial files that the next start compacts, and breaks ARCH_SER_BATCH wave batching).
@@ -22716,7 +22758,11 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
     // nothing captured or under way: the period goes on. A compaction due to close (the prewarm over, no recapture queued) closes all the same: its recaptures are all in periods
     // handed over, and the last of them to be written finishes it, or this does when they all are (before, it stayed open for the run and the next start compacted again)
     if (!any) {
-        if (!batchable && !windowed_timer) arch_batch_drain();
+        if (!batchable && !windowed_timer) arch_batch_drain(drain);
+        if (windowed_timer && atomic_load(&g_arch_held)) {   // on g_arch_q: the periods kept during play, with nothing captured since
+            if (!ser_try_begin()) return 1;
+            @autoreleasepool { arch_write_batch(1, ARCH_DRAIN_QUIET); }
+        }
         if (!only && g_compact_enabled && atomic_load(&g_compacted) && !atomic_load(&g_warm_running) && !atomic_load(&g_compact_harvests) && !atomic_exchange(&g_compact_closed, 1))
             dispatch_async(g_arch_q, ^{ if (!atomic_load(&g_compact_periods)) arch_compact_finish(); });   // on the queue that writes them: after any write under way
         return 0;
@@ -22739,18 +22785,18 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
         dispatch_group_enter(g_arch_pending);
     }
     os_unfair_lock_unlock(&g_ep_lock);
-    if (!any) { if (windowed_timer) ser_end(); else if (!batchable) arch_batch_drain(); return 0; }
-    if (!batchable && !windowed_timer) atomic_fetch_add(&g_arch_flush_gen, 1);
+    if (!any) { if (windowed_timer) ser_end(); else if (!batchable) arch_batch_drain(drain); return 0; }
+    if (!batchable && !windowed_timer) handover_gen = atomic_fetch_add(&g_arch_flush_gen, 1) + 1;
     if (windowed_timer) {
         @autoreleasepool {
             old->comp = nil;
             if (!g_arch_batch) g_arch_batch = [NSMutableArray array];
             [g_arch_batch addObject:old];
-            arch_write_batch(1);
+            arch_write_batch(1, ARCH_DRAIN_QUIET);
         }
     } else {
-        dispatch_group_notify(old->busy, g_arch_q, ^{ @autoreleasepool { arch_enqueue_epoch(old, batchable, handover_gen); } });
-        if (mode == ARCH_FLUSH_NOW) arch_batch_drain();
+        dispatch_group_notify(old->busy, g_arch_q, ^{ @autoreleasepool { arch_enqueue_epoch(old, batchable, now, handover_gen); } });
+        if (now) arch_batch_drain(drain);
     }
     return 0;
 }
@@ -22770,6 +22816,7 @@ void mtl_arch_save(int wait_ms, int ending) {
     long late = wait_ms > 0 && arch_harvest_wait(until);
     int n = atomic_load(&g_arch_new);
     arch_hand_over(nil, ARCH_FLUSH_NOW);
+    if (ending || wait_ms > 0) arch_batch_drain(ARCH_DRAIN_ALL);   // the periods kept during play too
     // Going to the background: a write under way is suspended with the app, and the app may then be ended. That is no crash in Metal, so this run's marker goes now (a later
     // write sets it again); without this, every start after a player left during a compaction kept its files for good (kid-with-sword-remake L6, cheemu's logs 37-40)
     if (!wait_ms && !ending) { os_unfair_lock_lock(&g_mark_lock); if (g_mark_mine) { unlink(arch_compact_marker().fileSystemRepresentation); g_mark_mine = 0; } os_unfair_lock_unlock(&g_mark_lock); return; }
@@ -22788,7 +22835,7 @@ int mtl_arch_wait_written(int ms) {
     return dispatch_group_wait(g_arch_pending, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC)) == 0;
 }
 // What the harvest queue holds captured, then a flush, then every period handed over is written (not on g_arch_q, which writes them, nor on the harvest queue)
-static void arch_flush_wait(void) { arch_harvest_wait(DISPATCH_TIME_FOREVER); arch_flush(); arch_batch_drain(); if (g_arch_pending) dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER); }
+static void arch_flush_wait(void) { arch_harvest_wait(DISPATCH_TIME_FOREVER); arch_flush(); arch_batch_drain(ARCH_DRAIN_ALL); if (g_arch_pending) dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER); }
 // Recaptures offline packaging keys lost when a flush period was discarded or a capture fell back to plain compilation.
 // Runs only after arch_flush_wait() has drained prior writes and released the serialization gate (never on g_arch_q).
 // Known-buildable lost pipelines are retried in batched fresh periods first so an unconfirmed/poison pipeline cannot

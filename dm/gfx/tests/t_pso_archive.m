@@ -1435,8 +1435,41 @@ int main(int argc, char **argv) { @autoreleasepool {
         g_arch_period_max = 1;
         cd.vertexDescriptor.layouts[16].stride += 16;
         EXPECT("capture fills another period", 1, pso_build(cd, 0, &err) != nil);
-        dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
-        EXPECT("full period also writes during presentation", 3, archive_files(@(dir)).count);
+        dispatch_sync(g_arch_q, ^{});
+        EXPECT("a full period is not written during presentation", 2, archive_files(@(dir)).count);
+        EXPECT("the full period is kept", 1, atomic_load(&g_arch_held));
+        EXPECT("captures go on beside one kept period", 1, arch_capturing());
+        fire_archive_timer();
+        EXPECT("the timer leaves it while the game presents", 2, archive_files(@(dir)).count);
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("capture fills a second kept period", 1, pso_build(cd, 0, &err) != nil);
+        dispatch_sync(g_arch_q, ^{});
+        EXPECT("two periods are kept", ARCH_HELD_MAX, atomic_load(&g_arch_held));
+        EXPECT("no more captures until they are written", 0, arch_capturing());
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("a pipeline is built all the same", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 2);
+        arch_flush();
+        dispatch_sync(g_arch_q, ^{});
+        EXPECT("a flush with nothing captured writes neither during presentation", 2, archive_files(@(dir)).count);
+        int wave = g_arch_ser_batch; g_arch_ser_batch = 1;   // iOS: one period at a time
+        atomic_store(&dm_present_ns, now_ns() - idle_ns);
+        ser_compile_begin();
+        fire_archive_timer();
+        EXPECT("the paused game's timer waits for a compile", 2, archive_files(@(dir)).count);
+        ser_compile_end();
+        fire_archive_timer();
+        EXPECT("the paused game's timer writes both", 4, archive_files(@(dir)).count);
+        EXPECT("nothing is kept", 0, atomic_load(&g_arch_held) + atomic_load(&g_arch_new));
+        EXPECT("captures again", 1, arch_capturing());
+        atomic_store(&dm_present_ns, now_ns());
+        for (int i = 0; i < 2; i++) { cd.vertexDescriptor.layouts[16].stride += 16; EXPECT("capture fills a period to quit with", 1, pso_build(cd, 0, &err) != nil); }
+        dispatch_sync(g_arch_q, ^{});
+        EXPECT("both kept", 2, atomic_load(&g_arch_held));
+        mtl_arch_save(20000, 0);
+        EXPECT("a save that waits writes every kept period during presentation", 6, archive_files(@(dir)).count);
+        const int base = (int)archive_files(@(dir)).count;
+        g_arch_ser_batch = wave;
+        test_timer_block = nil; atomic_store(&g_arch_sched, 0);
         g_arch_period_max = ARCH_PERIOD_MAX;
         test_layer = nil;
         cd.vertexDescriptor.layouts[16].stride += 16;
@@ -1444,16 +1477,16 @@ int main(int argc, char **argv) { @autoreleasepool {
         atomic_store(&dm_present_ns, now_ns());
         fire_archive_timer();
         dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
-        EXPECT("headless timer wrote the capture", 4, archive_files(@(dir)).count);
+        EXPECT("headless timer wrote the capture", base + 1, archive_files(@(dir)).count);
         g_pre_tool = 1;   // the prebuild tool: a file per full period and the rest at a pass's end, never one per timer
         cd.vertexDescriptor.layouts[16].stride += 16;
         EXPECT("tool: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
         fire_archive_timer();
         dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
-        EXPECT("tool: the timer writes nothing", 4, archive_files(@(dir)).count);
+        EXPECT("tool: the timer writes nothing", base + 1, archive_files(@(dir)).count);
         EXPECT("tool: the capture waits for the pass's end", 1, atomic_load(&g_arch_new));
         arch_flush_wait();
-        EXPECT("tool: the pass's end writes it", 5, archive_files(@(dir)).count);
+        EXPECT("tool: the pass's end writes it", base + 2, archive_files(@(dir)).count);
         g_pre_tool = 0;
         arch_batch_begin();   // bulk prepare / prebuild wave: timer writes nothing and does not bump g_arch_flush_gen
         uint64_t gen0 = atomic_load(&g_arch_flush_gen);
@@ -1461,12 +1494,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("batching: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
         fire_archive_timer();
         dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
-        EXPECT("batching: the timer writes nothing", 5, archive_files(@(dir)).count);
+        EXPECT("batching: the timer writes nothing", base + 2, archive_files(@(dir)).count);
         EXPECT("batching: flush generation unchanged", gen0, atomic_load(&g_arch_flush_gen));
         EXPECT("batching: the capture stays pending", 1, atomic_load(&g_arch_new));
         arch_batch_end();
         arch_flush_wait();
-        EXPECT("batching: pass end writes it", 6, archive_files(@(dir)).count);
+        EXPECT("batching: pass end writes it", base + 3, archive_files(@(dir)).count);
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive active flush: %d checks, %d failed\n", checks, failed);
         return failed != 0;
