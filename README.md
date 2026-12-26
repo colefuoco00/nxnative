@@ -12,18 +12,20 @@ This is [nxnative](https://github.com/seedds/nxnative) by way of the [HookLink b
 
 ### How it runs
 
-Three play sessions on an iPhone 17 Pro on 2026-12-26, handheld, 3D views at half size, counted by the app's own log:
+Four play sessions on an iPhone 17 Pro on 2026-12-26, handheld, 3D views at half size, counted by the app's own log:
 
 | Session | Frames drawn | Dropped |
 |---|---|---|
 | 30 fps, most graphics pipelines still built while playing | 41,281 | 1,072 (2.6 %) |
 | 30 fps, pipelines prepared before the first frame | 31,787 | 13 (0.04 %) |
-| 30 fps drawn, 60 shown with frame generation | 26,986 | 12 (0.04 %) |
+| 30 fps drawn, 60 shown with frame generation (two sessions) | 20,100 | 26 (0.13 %) |
 
-- With frame generation a drawn picture typically reached the screen 78 ms after the game made it (62 to 82), against 100 ms (96 to 131) at 30 fps without it.
-- iOS reported a thermal state of 1 at most (fair, on a scale of 0 to 3) in the frame generation session. The other two, which also built pipelines, reached 2.
-- All three rows are this fork: they show what preparing the pipelines does. Plain nxnative and HookLink were not measured on this phone.
-- The sessions took their own routes through the early game (Kokiri Forest, the Great Deku Tree) and include time standing still. Later areas and other iPhones are not tested yet.
+- With frame generation a drawn picture typically reached the screen 78 ms after the game made it, against 100 ms at 30 fps without it.
+- iOS reported a thermal state of 1 at most (fair, on a scale of 0 to 3) in the frame generation sessions. The other two, which also built pipelines, reached 2.
+- The frame generation row counts only the stretches where it was on throughout. It also pauses in the game's menus, and until the fix below it paused in simple rooms too.
+- What is left: when the phone lowers its processor's clock, or data comes from storage, a frame now and then comes late, and the counter dips from 60 to about 53 for a moment.
+- All rows are this fork: they show what preparing the pipelines does. Plain nxnative and HookLink were not measured on this phone.
+- The sessions took their own routes through the early game (Kokiri Forest, the Great Deku Tree and its boss) and include time standing still. Later areas and other iPhones are not tested yet.
 - They ran a [test build](dm/ios/tools/stream_server.py) that reads the game's files from a computer over USB. A complete app from this branch has not been played on a phone yet.
 
 ### What it adds over nxnative and HookLink
@@ -31,7 +33,7 @@ Three play sessions on an iPhone 17 Pro on 2026-12-26, handheld, 3D views at hal
 - **Far fewer stutters in new places.** The first 17,163 rows of the game's pipeline list are built before the first frame and stay in memory (about 1.1 GB on that phone). They include 4,008 that enemies, foliage, shadows and the first area still built while playing. A pipeline that is still missing holds a frame for 12 ms at most; the object then appears a moment later.
 - **No long freeze when pipelines are saved.** Writing 2,000 new pipelines to storage stopped the game for 22 s at a lake. The write now waits for a pause in the game. Not confirmed on a phone yet.
 - **Full game speed through a slow stretch.** The game's step follows the measured frame time down to 10 fps, and short stalls are made up, where it used to turn into slow motion. Not confirmed on a phone yet.
-- **Frame generation that gives way.** While frames keep dropping its pictures get smaller before it stops, and a few late frames during a load no longer count.
+- **Frame generation that gives way.** While frames keep dropping its pictures get smaller before it stops, and a few late frames during a load no longer count. It also no longer mistakes a simple room for a menu, where it paused and the game showed 30. Not confirmed on a phone yet.
 - **Lighter area loads.** Texture levels that are never drawn are no longer read from storage, and a frame's stand-in textures stop after 4 ms.
 - **Handheld on a TV.** Showing the game on a TV no longer switches it to the heavier docked mode (Docked on a TV, in the launcher).
 - **iPhone defaults for this game.** 30 fps with frame generation, half-size 3D views, half-size shadow maps, 4x texture filtering and one Metal queue. All but the last two are launcher settings.

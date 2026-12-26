@@ -44843,14 +44843,19 @@ int mtl_snap_acquire_ready(void) {
 // told from what the game draws: about 180 draws a frame against 1,000-2,500 in the world (the title, file select and loading under 300). Below FG_MENU_DRAWS for FG_MENU_IN presents in
 // a row the interpolation stops (each present shown on both ticks), and FG_MENU_OUT presents at or above it start it again. Only once the game has drawn FG_MENU_ARM presents at or above
 // it (about 30 s of play), so the title screen and the opening cutscene keep their generated frames
+// Few draws alone are not a menu: rooms and close views in the world draw 180-300 a frame too, and on an iPhone 17 Pro (2026-12-26) the interpolation stayed off for as long as the player
+// stood in one (32,337 of 39,000 frames of a session). The world goes through the game's upscaler, so a present whose frame MetalFX upscaled (g_up_mfx_n) is not a menu, whatever it
+// draws. With the game's own upscaler (DM_UPSCALER=game) only the draws tell, as before
 enum { FG_MENU_DRAWS = 300, FG_MENU_IN = 6, FG_MENU_OUT = 2, FG_MENU_ARM = 900 };
 static int g_fg_paused; static uint64_t g_fg_pd_last, g_fg_pauses; static int g_fg_low, g_fg_high, g_fg_armed;
 static int fg_menu_pause(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_FRAMEGEN_MENU_PAUSE"); on = !e || atoi(e) != 0; MLOG("frame generation: %s (DM_FRAMEGEN_MENU_PAUSE)", on ? "pauses in the game's menus (under 300 draws a frame, after 30 s of play)" : "never pauses in the game's menus"); }
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_FRAMEGEN_MENU_PAUSE"); on = !e || atoi(e) != 0; MLOG("frame generation: %s (DM_FRAMEGEN_MENU_PAUSE)", on ? "pauses in the game's menus (under 300 draws a frame and nothing upscaled, after 30 s of play)" : "never pauses in the game's menus"); }
     uint64_t d = __atomic_load_n(&g_stat_draw, __ATOMIC_RELAXED), n = d - g_fg_pd_last; g_fg_pd_last = d;   // draws since the last present (the replay thread counts them)
+    static uint64_t up_last, low_world; uint64_t up = __atomic_load_n(&g_up_mfx_n, __ATOMIC_RELAXED); int world = up != up_last; up_last = up;   // the frame went through the upscaler
     if (!on) return 0;
     uint64_t f = atomic_load(&g_cur_frame);
-    if (n >= FG_MENU_DRAWS) {
+    if (n < FG_MENU_DRAWS && world && g_fg_armed >= FG_MENU_ARM && low_world++ % 1800 == 0) MLOG("frame generation: goes on at frame %llu with %llu draws a frame, the world's (upscaled); %llu such presents so far", (unsigned long long)f, (unsigned long long)n, (unsigned long long)low_world);
+    if (n >= FG_MENU_DRAWS || world) {
         g_fg_low = 0; if (g_fg_armed < FG_MENU_ARM && ++g_fg_armed == FG_MENU_ARM) MLOG("frame generation: menu pause armed at frame %llu (30 s of play)", (unsigned long long)f);
         if (g_fg_paused && ++g_fg_high >= FG_MENU_OUT) { g_fg_paused = 0; g_fg_high = 0; if (g_fg_pauses <= 200) MLOG("frame generation: resumed at frame %llu (%llu draws a frame)", (unsigned long long)f, (unsigned long long)n); }
     } else {
