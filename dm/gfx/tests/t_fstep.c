@@ -727,9 +727,15 @@ int main(void) {
         for (int i = 0; i < 20; i++) v = nvn_fdelta_next(&f, t += 50000000);
         check(fabsf(v - 0.05f) < 0.0001f, "frame time: 50 ms at 20 fps");
         v = nvn_fdelta_next(&f, t += 2000000000);
-        check(v > 0.05f && v < 0.0625f, "frame time: a 2 s stall counts 0.1 s in the mean");
+        check(fabsf(v - 0.075f) < 0.0001f, "frame time: a 2 s stall counts 0.25 s in the mean");
         for (int i = 0; i < 20; i++) v = nvn_fdelta_next(&f, t += 200000000);
-        check(fabsf(v - 4.0f / 60) < 0.0001f, "frame time: stops at 4 frames of 60 fps");
+        check(fabsf(v - 0.1f) < 0.0001f, "frame time: stops at 100 ms");
+        nvn_fdelta g = {0}; double real = 0, game = 0; t = 1000;   // a 250 ms hitch at 30 fps is made up within the frames that hold it in the mean
+        for (int i = 0; i < 40; i++) { double d = i == 20 ? 0.25 : 1.0 / 30; float x = nvn_fdelta_next(&g, t += (uint64_t)(d * 1e9)); if (i) { real += d; game += fmax(x, 1.0 / 30); } }
+        check(fabs(game - real) < 0.002, "frame time: a 250 ms hitch at 30 fps is made up");
+        nvn_fdelta o = {.max_ms = 4000.0 / 60}; t = 1000;
+        for (int i = 0; i < 20; i++) v = nvn_fdelta_next(&o, t += 200000000);
+        check(fabsf(v - 4.0f / 60) < 0.0001f, "frame time: the caller's own limit");
     }
     {   // A drain of standing frames (nvn_fstep_drain_cut), in ms against a 16.7 ms hold
         uint64_t pw = 20; check(nvn_fstep_drain_cut(33, 17, 16, 0, &pw) == 17 && pw == 4, "a drain of one tick: the frame shows its hold, the pacing wait loses the tick");

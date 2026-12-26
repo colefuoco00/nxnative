@@ -4355,7 +4355,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)(movie != 0), __ATOMIC_RELAXED);   // the stubs' copy of the movie state (hle.h)
     if (dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + FSTEP_FT_MARK_OFF), __ATOMIC_RELAXED) && !dm_detclock_enabled()) {   // a main that steps by the frame time (Ocarina of Time's stub, FSTEP_FT_OFF)
         static int on = -1; static nvn_fdelta fd;
-        if (on < 0) { const char *e = getenv("DM_FRAME_DELTA"); on = !e || strcmp(e, "0"); LOG("[nvn] game step from the measured frame time: %s", on ? "on" : "off (DM_FRAME_DELTA=0)"); }
+        if (on < 0) { const char *e = getenv("DM_FRAME_DELTA"); on = !e || strcmp(e, "0"); const char *m = getenv("DM_FRAME_DELTA_MAX_MS"); double ms = m && *m ? atof(m) : 0; fd.max_ms = ms >= 34 && ms <= 200 ? ms : NVN_FDELTA_MAX_MS;
+            LOG("[nvn] game step from the measured frame time: %s, %.0f ms at most", on ? "on" : "off (DM_FRAME_DELTA=0)", fd.max_ms); }
         if (on) { float s = nvn_fdelta_next(&fd, now_ns()); uint32_t b; memcpy(&b, &s, sizeof b); __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_FT_OFF), b, __ATOMIC_RELAXED); }
     }
     int c = fps_step_cap();

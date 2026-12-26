@@ -51,18 +51,22 @@
 #include <stdint.h>
 #include <string.h>
 
-// Frame time for a game that steps by it (Ocarina of Time's patches.py): the mean of the last NVN_FDELTA_N present intervals in seconds, or 0 at the target rate. A stall counts at most
-// 0.1 s, so a load does not jump the game forward, and the result stops at 4 frames of 60 fps; under 1.1 frames the game's own fixed step is smoother than a noisy measured one
+// Frame time for a game that steps by it (Ocarina of Time's patches.py): the mean of the last NVN_FDELTA_N present intervals in seconds, or 0 at the target rate. The result stops at
+// NVN_FDELTA_MAX_MS (10 fps; the caller may set another in max_ms), and a stall counts at most 2.5 times that, what NVN_FDELTA_N steps of it make up at 30 fps, so a load does not
+// jump the game forward; under 1.1 frames the game's own fixed step is smoother than a noisy measured one. The limits were 66.7 ms (15 fps) and 100 ms: below 15 fps the game played in
+// slow motion, and of a 250 ms hitch 183 ms were never made up (Ocarina of Time on an iPhone 17 Pro building pipelines in play: 111.2 s of play moved the game by 106.5 s, by these limits 109.3)
 #define NVN_FDELTA_N 8
-typedef struct { uint64_t last; double t[NVN_FDELTA_N]; int n, i; } nvn_fdelta;
+#define NVN_FDELTA_MAX_MS 100.0
+typedef struct { uint64_t last; double t[NVN_FDELTA_N]; int n, i; double max_ms; } nvn_fdelta;   // max_ms: 0 = NVN_FDELTA_MAX_MS
 static inline float nvn_fdelta_next(nvn_fdelta *f, uint64_t now_ns) {
     uint64_t was = f->last; f->last = now_ns;
     if (!was) return 0;
+    const double top = (f->max_ms > 0 ? f->max_ms : NVN_FDELTA_MAX_MS) / 1e3, stall = 2.5 * top;
     double s = (double)(now_ns - was) / 1e9, sum = 0;
-    f->t[f->i] = s > 0.1 ? 0.1 : s; f->i = (f->i + 1) % NVN_FDELTA_N; if (f->n < NVN_FDELTA_N) f->n++;
+    f->t[f->i] = s > stall ? stall : s; f->i = (f->i + 1) % NVN_FDELTA_N; if (f->n < NVN_FDELTA_N) f->n++;
     for (int i = 0; i < f->n; i++) sum += f->t[i];
     double mean = sum / f->n;
-    return mean * 60 < 1.1 ? 0.0f : (float)fmin(mean, 4.0 / 60);
+    return mean * 60 < 1.1 ? 0.0f : (float)fmin(mean, top);
 }
 
 #define FSTEP_MAX 3           // the largest step: both games' own interval logic uses 1–3 (BotW clamps to [2, 3], TOTK picks 2 or 3), so their integer readers never see 4
