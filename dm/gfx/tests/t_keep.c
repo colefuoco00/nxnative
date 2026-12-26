@@ -26,6 +26,7 @@ int main(void) {
     CHECK(nvn_keep_cut(l, ln, 3) == (size_t)(strstr(l, "R\t4") - l), "a last row with no newline is left out");
     CHECK(nvn_keep_cut(l, ln, 4) == ln && nvn_keep_cut(l, ln, 99) == ln, "a list with no more rows is whole");
     CHECK(nvn_keep_cut(l, 0, 3) == 0 && nvn_keep_cut("R\t1\n", 4, 1) == 4, "an empty list, and one row");
+    CHECK(nvn_keep_count(l, ln) == 4 && nvn_keep_count(l, 0) == 0 && nvn_keep_count("R\t1\r\n\r\nC\t2\r\n", 12) == 2, "the rows counted are the ones the cut counts");
     CHECK(nvn_keep_whole(36 * G, 0, 0) && nvn_keep_whole(25 * G + G / 2, 21 * G / 2, 0), "with room on the disk the whole list is prepared");
     CHECK(!nvn_keep_whole(36 * G - 1, 0, 0) && !nvn_keep_whole(23 * G / 2, 21 * G / 2, 0), "short of disk only the rows kept are");
     CHECK(!nvn_keep_whole(0, 90 * G, 0), "a disk that cannot be read counts as short");

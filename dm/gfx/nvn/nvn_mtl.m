@@ -26178,7 +26178,7 @@ int mtl_pso_prebuild_tool(void) {
     uint32_t skip_stale;
 } @end
 @implementation WarmScanFile @end
-// DM_PSO_KEEP: the first rows of the prewarm lists (this device's pso_user.tsv first, then the profile's list in its order) loaded from the archive before the first frame and kept, after
+// DM_PSO_KEEP: every row of this device's pso_user.tsv, then the first rows of the profile's list in its order, loaded from the archive before the first frame and kept, after
 // a compile-only prewarm, which leaves every pipeline to its first draw. A lookup in play reads the pipeline from the disk on the submit thread: 8-46 ms each on an iPhone 17 Pro (Ocarina
 // of Time), against 1.6 ms among many at start. Rows left out, by the limit or the memory guard, go into pso_user.tsv when a draw uses them (g_warm_capped, g_warm_budget_stop:
 // pso_user_record), so the next start loads them first. g_warm_running stays 0: nothing found here is captured again for a compaction
@@ -26189,6 +26189,8 @@ static void warm_keep(NSArray<NSString *> *paths) {
     if (!floor) { MLOG("pipelines kept from the start: none, %llu MB of memory headroom (DM_PSO_KEEP)", (unsigned long long)(avail >> 20)); return; }
     atomic_store(&g_warm_compile_only, 0);
     g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
+    NSString *own = pso_user_path(); NSData *ud = own && [paths containsObject:own] ? pso_manifest_read_data(own) : nil;
+    if (ud) rows += nvn_keep_count(ud.bytes, ud.length);
     long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, rows, &lines, &skipped);
     warm_budget_begin(1); atomic_store(&g_warm_avail_floor, floor);
     if (lines) warm_prepare(tasks, lines);

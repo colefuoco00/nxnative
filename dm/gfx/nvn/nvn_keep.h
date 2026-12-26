@@ -21,6 +21,16 @@ static inline size_t nvn_keep_cut(const char *p, size_t n, long rows) {
     }
     return n;
 }
+// The rows of a prewarm list. This device's own (pso_user.tsv) are loaded on top of DM_PSO_KEEP, so a long session's rows do not push the profile's first ones out
+static inline long nvn_keep_count(const char *p, size_t n) {
+    long k = 0;
+    for (size_t i = 0; i < n; ) {
+        size_t e = i; while (e < n && p[e] != '\n') e++;
+        k += e > i && p[i] != '#' && p[i] != '\r';
+        i = e < n ? e + 1 : n;
+    }
+    return k;
+}
 // Whether a start prepares a whole list longer than the rows kept: when the disk has room for the archive of all of it, 36 GB counting what the archive holds already. Ocarina of Time's
 // took 10.6 GB with 44,346 pipelines on an iPhone 17 Pro and all its rows add some 6; the game's memory files take 8 more, and a disk that fills stops the game (DM_GUEST_FILE_MIN_FREE).
 // A choice of the whole list stays (was): the archive takes that room itself, and a shorter list would have the sweep remove what was built
