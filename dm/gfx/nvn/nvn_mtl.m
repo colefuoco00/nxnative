@@ -43594,12 +43594,12 @@ static uint64_t g_fg_late;
 #define FG_AGAIN 30
 static double g_fg_taken_at;   // display-link thread: the target time of the tick that last took a frame from the queue
 static int g_fg_steady, g_fg_starved, g_fg_need = 1; static uint64_t g_fg_paused_late, g_fg_paused_behind, g_fg_last_drop;
-// While frames keep dropping (a drop within FG_AGAIN presents of the one before), the interpolation is not run at all (g_fg_shed, read by snap_take): pausing only what is shown
+// While frames keep dropping (nvn_fgs_lasting), the interpolation is not run at all (g_fg_shed, read by snap_take): pausing only what is shown
 // left it costing its GPU time just when the GPU was short (X11 on a hot iPhone, log 8: the game 19-22 ms and the interpolation 10 ms a frame against 33, 55-123 of 300 frames
 // dropped). It runs again after g_fg_resume presents in a row in time, 30 at first and twice as many after each new shed (up to DM_FRAMEGEN_RESUME, 30 by default: no doubling), so it does not flap between 60 and 30;
 // a minute in time halves it again. Decided by dropped frames, not by the device's temperature
 // First the interpolation is made lighter (g_fg_step, nvn_fg_size.h); it stops when that does not help
-static _Atomic int g_fg_step; static uint64_t g_fg_step_calm, g_fg_step_up_at, g_fg_steps; static int g_fg_step_need = NVN_FGS_CALM;
+static _Atomic int g_fg_step; static nvn_fgs_drops g_fg_drops; static uint64_t g_fg_step_calm, g_fg_step_up_at, g_fg_steps; static int g_fg_step_need = NVN_FGS_CALM;
 static double fg_fixed_scale(void); static _Atomic uint64_t g_fg_gpu_avg_us, g_fg_shown_px;
 static _Atomic int g_fg_shed; static int g_fg_resume = 30; static uint64_t g_fg_sheds, g_fg_shed_frames, g_fg_calm;
 // The longest wait (DM_FRAMEGEN_RESUME, presents, default 30): with the doubling up to 300 (10 s) an iPhone 17 Pro's Hyrule Field, where the game drops a few frames by
@@ -43844,14 +43844,14 @@ static struct timespec link_deadline(uint64_t ns);
         // Behind: older presents were dropped for this one. One newer present waiting is not: with snapshots the game runs a frame ahead of the screen, and taking that
         // as behind paused frame generation for 1,060 of about 2,900 presents of a run that dropped next to no frames (HookLink log 80)
         int behind = ticket > first, late = g_fg_starved, drop = behind || late; g_fg_starved = 0;
-        if (drop) { int again = !fg_shed_on() || (g_fg_last_drop && ticket - g_fg_last_drop <= FG_AGAIN); g_fg_need = again ? FG_STEADY : 1; g_fg_last_drop = ticket;
-            int step = atomic_load(&g_fg_step), next = again && fg_shed_on() && fg_on() && !atomic_load(&g_fg_shed) ? nvn_fgs_down((double)atomic_load(&g_fg_shown_px), step, fg_fixed_scale(), atomic_load(&g_fg_gpu_avg_us) / 1e3) : -1;
+        if (drop) { int again = !fg_shed_on() || (g_fg_last_drop && ticket - g_fg_last_drop <= FG_AGAIN), lasting = nvn_fgs_lasting(&g_fg_drops, ticket); g_fg_need = again ? FG_STEADY : 1; g_fg_last_drop = ticket;
+            int step = atomic_load(&g_fg_step), next = lasting && fg_shed_on() && fg_on() && !atomic_load(&g_fg_shed) ? nvn_fgs_down((double)atomic_load(&g_fg_shown_px), step, fg_fixed_scale(), atomic_load(&g_fg_gpu_avg_us) / 1e3) : -1;
             g_fg_step_calm = 0;
             if (next > 0) {
                 if (g_fg_step_up_at && ticket - g_fg_step_up_at <= 600) g_fg_step_need = MIN(g_fg_step_need * 2, NVN_FGS_CALM_MAX);   // the step up did not hold: longer before the next
                 if (++g_fg_steps <= 200) MLOG("frame generation: frames keep dropping and the interpolation takes %.1f ms: its pictures are made smaller (step %d of %d)", atomic_load(&g_fg_gpu_avg_us) / 1e3, next, NVN_FGS_STEPS - 1);
-                atomic_store(&g_fg_step, next); atomic_store(&g_fg_gpu_avg_us, 0); g_fg_last_drop = 0;   // the next drop counts as a lone one: the lighter pictures get their chance
-            } else if (again && fg_shed_on() && fg_on() && !atomic_load(&g_fg_shed)) { atomic_store(&g_fg_shed, 1); if (g_fg_sheds++) g_fg_resume = MIN(g_fg_resume * 2, fg_resume_cap()); g_fg_calm = 0;
+                atomic_store(&g_fg_step, next); atomic_store(&g_fg_gpu_avg_us, 0); g_fg_last_drop = 0; g_fg_drops = (nvn_fgs_drops){0};   // the next drop counts as a lone one: the lighter pictures get their chance
+            } else if (lasting && fg_shed_on() && fg_on() && !atomic_load(&g_fg_shed)) { atomic_store(&g_fg_shed, 1); if (g_fg_sheds++) g_fg_resume = MIN(g_fg_resume * 2, fg_resume_cap()); g_fg_calm = 0;
                 MLOG("frame generation: frames keep dropping, the interpolation stops until %d presents in a row come in time (#%llu)", g_fg_resume, (unsigned long long)g_fg_sheds); } }
         g_fg_steady = drop ? 0 : g_fg_steady + 1;
         if (atomic_load(&g_fg_shed) && g_fg_steady >= g_fg_resume) { atomic_store(&g_fg_shed, 0); MLOG("frame generation: %d presents in time, the interpolation runs again", g_fg_steady); }
