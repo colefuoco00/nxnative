@@ -232,6 +232,22 @@ private func gzipTest(_ text: String) -> Data {
         hm.apply()
         expect(d.object(forKey: "launcher.DM_HDR") == nil && String(cString: getenv("DM_HDR")) == "0", "Play forgets a saved value the game does not list and runs the default")
         d.removeObject(forKey: "launcher.DM_HDR"); unsetenv("DM_HDR")
+        // The frame rate mode and frame generation's row say the same thing on the first screen, and a mode set from outside stays as it is, whatever the row's own default is
+        let pair = try! JSONDecoder().decode([Setting].self, from: Data(#"[{"env":"DM_FRAME_MODE","kind":"choice","label":"Mode","note":"","default":"1","options":[["0","60"],["1","30"],["2","30+FG"],["3","60+FG"]]},{"env":"DM_FRAMEGEN","kind":"toggle","label":"FG","note":"","default":"0","on":"1","off":"0"}]"#.utf8))
+        for k in ["DM_FRAME_MODE", "DM_FRAMEGEN"] { unsetenv(k); d.removeObject(forKey: "launcher." + k) }
+        setenv("DM_ENV_LAUNCH_KEYS", "DM_FRAME_MODE", 1); setenv("DM_ENV_FILE_KEYS", "", 1); setenv("DM_FRAME_MODE", "2", 1)
+        let outside = LauncherModel(pair, defaults: d)
+        expect(outside.values["DM_FRAME_MODE"] == "2" && outside.values["DM_FRAMEGEN"] == "1", "a mode 2 set at launch shows frame generation on")
+        expect(outside.fixed.contains("DM_FRAMEGEN"), "a mode set at launch locks frame generation's row with it")
+        setenv("DM_ENV_LAUNCH_KEYS", "", 1); unsetenv("DM_FRAME_MODE")
+        let inside = LauncherModel(pair, defaults: d)
+        expect(inside.values["DM_FRAME_MODE"] == "1" && inside.values["DM_FRAMEGEN"] == "0", "steady 30 shows frame generation off")
+        inside.values["DM_FRAMEGEN"] = "1"
+        expect(inside.values["DM_FRAME_MODE"] == "2", "turning frame generation on picks 30 fps + frame generation")
+        d.set("2", forKey: "launcher.DM_FRAME_MODE")
+        let saved = LauncherModel(pair, defaults: d)
+        expect(saved.values["DM_FRAME_MODE"] == "2" && saved.values["DM_FRAMEGEN"] == "1", "a saved mode 2 opens with frame generation on")
+        for k in ["DM_FRAME_MODE", "DM_FRAMEGEN"] { unsetenv(k); d.removeObject(forKey: "launcher." + k) }
         // Mac microphone device picker: held in LauncherModel so DM_SAVED_CHOICES=0 and Quit keep launcher.DM_MIC_DEVICE intact while Play exports the chosen UID
         let micToggle = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_MIC","kind":"toggle","label":"Microphone","note":"","default":"0","on":"1","off":"0"}"#.utf8))
         unsetenv("DM_MIC"); unsetenv("DM_MIC_DEVICE"); unsetenv("DM_SAVED_CHOICES")

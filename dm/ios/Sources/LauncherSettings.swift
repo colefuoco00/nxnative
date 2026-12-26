@@ -69,8 +69,9 @@ final class LauncherModel: ObservableObject {
     @Published var values: [String: String] = [:] { didSet { linkFrameGeneration(oldValue) } }
     private var linking = false
     // HookLink X1: frame generation and the frame rate mode are one choice (DM_FRAME_MODE 0 = 60, 1 = steady 30, 2 = 30 + frame generation, 3 = 60 + frame generation). Turning frame
-    // generation on or off moves the mode between 60 and 60 + frame generation, or steady 30 and 30 + frame generation; picking a mode sets frame generation to match. Only after init:
-    // property observers do not run there, so the saved choices load as they were
+    // generation on or off moves the mode between 60 and 60 + frame generation, or steady 30 and 30 + frame generation; picking a mode sets frame generation to match. Only after init,
+    // which holds linking: didSet does run there for a @Published property, and loading frame generation's own row (off by default) after a mode 2 from the launch environment put the
+    // mode back to 1 on the screen while the game ran mode 2 (an iPhone 17 Pro, 2026-12-26)
     private func linkFrameGeneration(_ old: [String: String]) {
         guard !linking, let fm = settings.first(where: { $0.env == "DM_FRAME_MODE" }), let fg = settings.first(where: { $0.env == "DM_FRAMEGEN" }) else { return }
         linking = true; defer { linking = false }
@@ -99,7 +100,11 @@ final class LauncherModel: ObservableObject {
         self.settings = settings
         let env = ProcessInfo.processInfo.environment
         fromLaunch = Set((env["DM_ENV_LAUNCH_KEYS"] ?? "").split(separator: " ").map(String.init))
-        fixed = fromLaunch.union((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init))
+        var held = fromLaunch.union((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init))
+        // A mode fixed from outside decides frame generation too (dm_frame_mode_apply), so its row is locked with it and shows what the mode does
+        let modeHeld = held.contains("DM_FRAME_MODE") && ["1", "2", "3", "4"].contains(env["DM_FRAME_MODE"] ?? "") && settings.contains { $0.env == "DM_FRAMEGEN" }
+        if modeHeld { held.insert("DM_FRAMEGEN") }
+        fixed = held
         ignoreSaved = env["DM_SAVED_CHOICES"] == "0"
         menuPositionChanged = !ignoreSaved && settings.contains { $0.env == "DM_MENU_BUTTON" } && defaults.object(forKey: Self.menuPositionKey) != nil
         #if os(macOS)
@@ -114,6 +119,7 @@ final class LauncherModel: ObservableObject {
         }
         #endif
         if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
+        linking = true; defer { linking = false }
         for s in settings {
             if fixed.contains(s.env), let v = env[s.env] {
                 values[s.env] = v
@@ -139,7 +145,7 @@ final class LauncherModel: ObservableObject {
             }
         }
         // Frame generation follows the frame rate mode from the start (the mode decides the game's frame generation, main.c dm_frame_mode_apply)
-        if let fm = settings.first(where: { $0.env == "DM_FRAME_MODE" }), let fg = settings.first(where: { $0.env == "DM_FRAMEGEN" }), !fixed.contains(fg.env) {
+        if let fm = settings.first(where: { $0.env == "DM_FRAME_MODE" }), let fg = settings.first(where: { $0.env == "DM_FRAMEGEN" }), modeHeld || !fixed.contains(fg.env) {
             let mode = values[fm.env] ?? fm.def; values[fg.env] = mode == "2" || mode == "3" ? fg.onValue : fg.offValue
         }
     }
