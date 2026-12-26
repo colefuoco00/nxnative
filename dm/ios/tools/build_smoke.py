@@ -93,7 +93,8 @@ def main():
         '-derivedDataPath', derived, '-jobs', str(max(1, args.jobs)),
         'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=',
         f'DM_XCODE_OUTPUT_ROOT={derived}', f'SYMROOT={derived}/Build/Products',
-        f'OBJROOT={derived}/Build/Intermediates.noindex', 'build')
+        f'OBJROOT={derived}/Build/Intermediates.noindex',
+        '-IDEBuildingContinueBuildingAfterErrors=YES', 'build')   # one run lists the errors of every file
 
     app = derived / 'Build/Products/Release-iphoneos/DmIOS.app'
     info = plistlib.loads((app / 'Info.plist').read_bytes())

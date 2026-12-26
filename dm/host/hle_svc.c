@@ -181,7 +181,6 @@ static int guest_file_mincore_vec(uint8_t *base, size_t len, size_t pg, size_t *
     return 0;
 }
 static __attribute__((unused)) int guest_file_mincore_range(uint8_t *base, size_t len, size_t pg, size_t *dirty_pages) { return guest_file_mincore_vec(base, len, pg, dirty_pages, NULL); }
-static double guest_file_dirty_vec(char *vec, size_t pg) {   // vec: NULL, or a byte for each page of the guest block, for guest_file_unbacked
 static int guest_file_bss_dirty(size_t pg, size_t *dirty_pages) {
     pthread_mutex_lock(&g_gf_bss_mu);
     int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
@@ -191,6 +190,7 @@ static int guest_file_bss_dirty(size_t pg, size_t *dirty_pages) {
     pthread_mutex_unlock(&g_gf_bss_mu);
     return 0;
 }
+static double guest_file_dirty_vec(char *vec, size_t pg) {   // vec: NULL, or a byte for each page of the guest block, for guest_file_unbacked
     size_t all = 0;
     if (vec) memset(vec, 0, g_reserve / pg);
     if (g_gf_n) {
