@@ -1,0 +1,36 @@
+# The streamed game files' test alone (dm/tools/tests/test_romfs_stream.py), on any Mac: smooth-macos26.yml runs the host's C tests, not dm/tools/tests. git push fork phone-test:smooth-stream starts it
+name: smooth-stream
+
+on:
+  push:
+    branches: [smooth-stream]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smooth-stream
+  cancel-in-progress: true
+
+jobs:
+  stream:
+    name: Streamed game files
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: |
+          set -o pipefail
+          python3 dm/tools/tests/test_romfs_stream.py -v 2>&1 | tee stream.log
+          ! grep -q skipped stream.log
+      - name: The end of a failed log, as annotations
+        if: failure()
+        run: tail -c 6000 stream.log | grep -v '^$' | tail -40 | while IFS= read -r l; do echo "::error::$l"; done
