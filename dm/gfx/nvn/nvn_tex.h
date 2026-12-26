@@ -16,6 +16,7 @@ typedef struct {
 } nvn_texlayout;
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o);
+uint64_t nvn_tex_data_size(const nvn_texlayout *l);   // The storage bytes up to the end of the last layer: size without a compressible texture's padding to 64 KB
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level);
 // Where the storage of the levels from `level` on starts in the first layer: a reader of only those levels needs [this, size). 0 (all of it) when the layout has no level offsets
 uint64_t nvn_tex_tail_offset(const nvn_texdesc *d, unsigned level);

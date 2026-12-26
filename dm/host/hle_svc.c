@@ -182,6 +182,15 @@ static int guest_file_mincore_vec(uint8_t *base, size_t len, size_t pg, size_t *
 }
 static __attribute__((unused)) int guest_file_mincore_range(uint8_t *base, size_t len, size_t pg, size_t *dirty_pages) { return guest_file_mincore_vec(base, len, pg, dirty_pages, NULL); }
 static double guest_file_dirty_vec(char *vec, size_t pg) {   // vec: NULL, or a byte for each page of the guest block, for guest_file_unbacked
+static int guest_file_bss_dirty(size_t pg, size_t *dirty_pages) {
+    pthread_mutex_lock(&g_gf_bss_mu);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    for (int b = 0; b < nb; b++) {
+        if (guest_file_mincore_range(g_gf_bss[b].base, g_gf_bss[b].size, pg, dirty_pages)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
+    }
+    pthread_mutex_unlock(&g_gf_bss_mu);
+    return 0;
+}
     size_t all = 0;
     if (vec) memset(vec, 0, g_reserve / pg);
     if (g_gf_n) {
@@ -197,12 +206,7 @@ static double guest_file_dirty_vec(char *vec, size_t pg) {   // vec: NULL, or a 
             if (hi > lo && guest_file_mincore_vec(g_as + lo * pg, (hi - lo) * pg, pg, &all, vec ? vec + lo : NULL)) return -1;
         }
     }
-    pthread_mutex_lock(&g_gf_bss_mu);
-    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
-    for (int b = 0; b < nb; b++) {
-        if (guest_file_mincore_vec(g_gf_bss[b].base, g_gf_bss[b].size, pg, &all, NULL)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
-    }
-    pthread_mutex_unlock(&g_gf_bss_mu);
+    if (guest_file_bss_dirty(pg, &all)) return -1;
     return (double)all * pg;
 }
 static __attribute__((unused)) double guest_file_dirty(size_t pg) { return guest_file_dirty_vec(NULL, pg); }
@@ -246,7 +250,7 @@ static double guest_file_free_important(void) {
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
 // HookLink X5: the dirty bytes guest_file_dirty found outside the guest memory's own files (main's module .bss backed by files): dirty less the pages marked in vec. They all
 // count as still to take a block (guest_file_unbacked knows only the guest memory's pages)
-static double guest_file_bss_dirty(double dirty, const char *vec, size_t np, size_t pg) {
+static double guest_file_bss_unbacked(double dirty, const char *vec, size_t np, size_t pg) {
     if (!vec) return dirty > 0 ? dirty : 0;
     size_t own = 0; for (size_t i = 0; i < np; i++) own += (vec[i] & MINCORE_MODIFIED) != 0;
     double d = dirty - (double)own * pg; return d > 0 ? d : 0;
@@ -276,7 +280,7 @@ static void *guest_file_thread(void *arg) {
         // guest memory's own files: a module .bss backed by files (main's guest_file_bss) is counted every time
         #define GF_COUNT() do { clock_gettime(CLOCK_MONOTONIC, &t0); \
                 dirty = (!g_gf_n || vec) ? guest_file_dirty_vec(vec, pg) : -1; \
-                unbacked = dirty >= 0 && gst ? guest_file_unbacked(vec, gst, g_reserve / pg, pg) + guest_file_bss_dirty(dirty, vec, g_reserve / pg, pg) : dirty; \
+                unbacked = dirty >= 0 && gst ? guest_file_unbacked(vec, gst, g_reserve / pg, pg) + guest_file_bss_unbacked(dirty, vec, g_reserve / pg, pg) : dirty; \
                 clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; } while (0)
         if (sec % 10 == 1) {
             most = -1;

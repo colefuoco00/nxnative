@@ -25,6 +25,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path, help='new scratch directory for inputs and build products')
     parser.add_argument('--layout', type=Path, help='module sizes by game (layouts.json): the blank modules take the real ones\' section sizes, '
                         'so the real code can be written over them where the game files are')
+    parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 3, help='parallel build jobs for xcodebuild')
     args = parser.parse_args()
     profile = game.load(os.environ.get('GAME') or os.environ.get('DM_GAME'))
     root = args.output.resolve()
@@ -89,7 +90,7 @@ def main():
         shaders, f'b-{chain}', '', derived, chain_h)
     run('xcodebuild', '-project', project / 'DmIOS.xcodeproj', '-scheme', 'DmIOS',
         '-configuration', 'Release', '-destination', 'generic/platform=iOS',
-        '-derivedDataPath', derived, '-jobs', '3',
+        '-derivedDataPath', derived, '-jobs', str(max(1, args.jobs)),
         'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=',
         f'DM_XCODE_OUTPUT_ROOT={derived}', f'SYMROOT={derived}/Build/Products',
         f'OBJROOT={derived}/Build/Intermediates.noindex', 'build')

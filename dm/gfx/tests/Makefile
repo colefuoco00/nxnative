@@ -299,6 +299,8 @@ t_stand: t_stand.c ../nvn/nvn_stand.h
 	clang -O1 -Wall -o $@ t_stand.c
 t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
+t_ft_hash: t_ft_hash.c ../nvn/nvn_ft_hash.h
+	clang -O1 -Wall -Wextra -Werror -o $@ t_ft_hash.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
 t_aniso_replay: $(OBJ_DIR)/t/t_aniso_replay.m.o $(MTL_T_OBJ)
@@ -549,12 +551,14 @@ check_t_present_queue: t_present_queue
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_PRESENT_QUEUE=1 ./t_present_queue snap
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_present_queue auto
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_present_queue auto
+# Presents through MetalFX's Metal 4 spatial scaler, which macOS 26's Metal validation stops on a setting with no public API ("_outputTextureBarrierStages not set"): validated from macOS 27
+MFX_PRESENT_DEBUG = $(if $(filter 26.%,$(shell sw_vers -productVersion)),,MTL_DEBUG_LAYER=1)
 t_present_copy: $(OBJ_DIR)/t/t_present_copy.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_present_copy
 check_t_present_copy: t_present_copy
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_PRESENT_QUEUE=1 ./t_present_copy
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_PRESENT_QUEUE=1 ./t_present_copy
+	$(MFX_PRESENT_DEBUG) DM_NVN_ENC_THREAD=0 DM_PRESENT_QUEUE=1 ./t_present_copy
+	$(MFX_PRESENT_DEBUG) DM_NVN_ENC_THREAD=1 DM_PRESENT_QUEUE=1 ./t_present_copy
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_PRESENT_QUEUE=0 ./t_present_copy
 t_present_hdr_copy: $(OBJ_DIR)/t/t_present_hdr_copy.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

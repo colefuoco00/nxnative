@@ -34,19 +34,19 @@ int main(void) { @autoreleasepool {
     NSArray *s4 = g_arch4, *s4p = g_arch4p; g_arch4 = g_arch4p = @[(id<MTL4Archive>)slow];
     state_reset(); memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.samples = 1;
     pso_key k; pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0);
-    MTLRenderPipelineDescriptor *d = pso_desc(&k, p->sh[0], p->sh[1], nil, 0); uint64_t off = pso_off(&k, p->sh[1], 0);
+    MTLRenderPipelineDescriptor *d = pso_desc(&k, p->sh[0], p->sh[1], nil, 0); uint64_t off = pso_off(&k, p->sh[1], 0); sb_pair sb = sb_pair_of(&k, p->sh[0], p->sh[1]);
 
     atomic_store(&g_cur_frame, 10); uint64_t t0 = bp_now();
-    CHECK(!pso_look_ready(d, off), "a lookup that does not end is not waited for");
+    CHECK(!pso_look_ready(d, off, sb), "a lookup that does not end is not waited for");
     double ms = (bp_now() - t0) / 1e6; CHECK(ms >= 30 && ms < 1000, "the draw waited for about the frame's 40 ms");
-    t0 = bp_now(); CHECK(!pso_look_ready(d, off) && pso_get(p, nil) == nil, "the frame's next draws are skipped");
+    t0 = bp_now(); CHECK(!pso_look_ready(d, off, sb) && pso_get(p, nil) == nil, "the frame's next draws are skipped");
     CHECK((bp_now() - t0) / 1e6 < 30, "they do not wait: the frame's wait is spent");
     CHECK(g_look_late == 3, "each is counted");
-    atomic_store(&g_cur_frame, 11); t0 = bp_now(); CHECK(!pso_look_ready(d, off), "the next frame waits again, within its own limit");
+    atomic_store(&g_cur_frame, 11); t0 = bp_now(); CHECK(!pso_look_ready(d, off, sb), "the next frame waits again, within its own limit");
     ms = (bp_now() - t0) / 1e6; CHECK(ms >= 30 && ms < 1000, "for about 40 ms");
     CHECK(atomic_load(&slow->calls) == 1, "one lookup was handed over for all of them");
     dispatch_semaphore_signal(slow->release);
-    int ready = 0; for (int i = 0; i < 100 && !ready; i++) { atomic_store(&g_cur_frame, 12 + i); ready = pso_look_ready(d, off); }
+    int ready = 0; for (int i = 0; i < 100 && !ready; i++) { atomic_store(&g_cur_frame, 12 + i); ready = pso_look_ready(d, off, sb); }
     CHECK(ready && !g_look_run.count, "once the lookup has ended the draw goes on");
     id<MTLRenderPipelineState> ps = nil; for (int i = 0; i < 200 && !ps; i++) { atomic_store(&g_cur_frame, 200 + i); ps = pso_get(p, nil); }
     CHECK(ps != nil, "and gets its pipeline, built in the background as the archive lacks it");
