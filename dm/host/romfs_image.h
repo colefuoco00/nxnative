@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "romfs_stream.h"
 
 typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flags; } __attribute__((packed)) img_ent;   // directory: a = first child, b = children; file: a = offset, b = size
 _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
@@ -26,7 +27,7 @@ static void romfs_image_close(romfs_img *m) {
 static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
     size_t got = 0;
     while (got < size) {
-        ssize_t n = pread(fd, (char *)buf + got, size - got, off + (off_t)got);
+        ssize_t n = romfs_fd_pread(fd, (char *)buf + got, size - got, off + (off_t)got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { if (!n) errno = EINVAL; return 0; }
         got += (size_t)n;

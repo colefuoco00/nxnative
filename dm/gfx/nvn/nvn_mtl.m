@@ -15306,7 +15306,7 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
             msl_img_slot_t *sl = &g_msl_slots[slot];
             int ws = atomic_load_explicit(&sl->whole_state, memory_order_acquire);
             if (ws == 0) ws = msl_image_whole_init_slot(slot, img);
-            if (ws == 1 && x->b && x->a <= sl->len && x->b <= sl->len - x->a)
+            if (ws == 1 && x->b && x->a <= sl->len && x->b <= sl->len - x->a && romfs_fd_need(img->fd, x->a, x->b))
                 return lib_mark_file(lib_from_slice(g_msl_slot_data[slot], sl->base + x->a, (size_t)x->a, (size_t)x->b, err), path);
             if (msl_image_map(img, x, &f)) return lib_mark_file(lib_from_map(f, err), path);
         }

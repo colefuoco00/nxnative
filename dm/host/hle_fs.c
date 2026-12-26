@@ -2104,7 +2104,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
     size_t got = 0;
     while (got < sz) {
-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
+        ssize_t r = romfs_fd_pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
         if (r < 0) { if (errno == EINTR) continue;
             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2

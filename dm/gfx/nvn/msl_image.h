@@ -40,6 +40,7 @@ static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
         }
         fd = m->pfd[i];
     }
+    if (!romfs_fd_need(fd, at, x->b)) return 0;
     uint64_t delta = at % (uint64_t)getpagesize();
     void *p = mmap(NULL, (size_t)(x->b + delta), PROT_READ, MAP_SHARED, fd, (off_t)(at - delta));
     if (p == MAP_FAILED) return 0;

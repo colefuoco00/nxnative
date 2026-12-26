@@ -13,6 +13,7 @@
 #include "front.h"
 #include "romfs_image.h"
 #include "romfs_identity.h"
+#include "romfs_stream.h"
 #include "player_env.h"
 #include "session_events.h"
 #ifndef DM_PLAYER_BUILD
@@ -59,9 +60,11 @@ static NSArray<NSString *> *romfs_document_images(NSString *doc) {
     }];
     return imgs;
 }
+static NSString *g_stream_romfs;   // a test build's game files, fetched over USB as they are read (stream_boot)
 static NSString *romfs_locate(NSString *prog) {   // prog: a game of several programs, the running program's folder in the app (p<N>); nil otherwise
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    if (g_stream_romfs) return romfs_image_complete(g_stream_romfs) ? g_stream_romfs : nil;
     if (prog) {   // the program's files are in the app (Documents holds one image, one program's)
         NSString *p = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:prog], *img = [p stringByAppendingPathComponent:@"romfs.img"], *d = [p stringByAppendingPathComponent:@"romfs"];
         if (romfs_image_complete(img)) return img;
@@ -202,6 +205,26 @@ static bool boot_switches(NSString *doc, NSString *res) {
     return true;
 }
 
+// A test build, marked by <App>/stream.txt: its game files and shader libraries stay on a computer and come over USB as the game reads them (dm/host/hle_romfs_stream.c,
+// dm/ios/tools/stream_server.py), and the log goes back the same way. In Library, not Caches: iOS may empty Caches, taking an image without its map. Under iOS's 20 s launch limit
+static int stream_boot(NSString *log) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"Stream"];
+    NSString *msl = [dir stringByAppendingPathComponent:@"msl"], *chain = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMChain"];
+    [fm createDirectoryAtPath:msl withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    NSString *romfs = [dir stringByAppendingPathComponent:@"romfs.img"], *shaders = [msl stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%@.img", chain]];
+    const char *const path[ROMFS_STREAM_FILES] = {romfs.fileSystemRepresentation, shaders.fileSystemRepresentation};
+    if (!romfs_stream_start(path, log.fileSystemRepresentation, ROMFS_STREAM_PORT, 12000)) {
+        snprintf(g_boot_message, sizeof g_boot_message, "This test version reads the game from your computer. Connect the cable, start the test program on the computer, then close this app and open it again.");
+        fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
+        return 0;
+    }
+    g_stream_romfs = romfs;
+    setenv("DM_MSL_DIR", msl.fileSystemRepresentation, 1);
+    return 1;
+}
+
 static NSString *program_env(void);
 static int boot_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -217,6 +240,7 @@ static int boot_env(void) {
     NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];
     [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
     if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+    if ([fm fileExistsAtPath:[res stringByAppendingPathComponent:@"stream.txt"]] && !stream_boot(log)) return 0;
     bool switches_ok = boot_switches(doc, res);
     dm_session_events_init(doc.fileSystemRepresentation, NULL, 1);   // before program_env so a missing variant or RomFS writes boot_failed
     if (!switches_ok) { dm_session_events_end_boot_failed(); return 0; }
