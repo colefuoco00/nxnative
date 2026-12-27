@@ -22,7 +22,7 @@ CP = re.compile(r'^ after pass (\d+) start ([+-][\d.]+) seg (\d+) copies (\d+) \
 CPU = re.compile(r' cpu start ([+-][\d.]+) duration ([\d.]+) us')
 FRAME = re.compile(r'\[gpuprof\] frame (\d+): render ([\d.]+) ms, compute / copy ([\d.]+) ms over (\d+) encoders.*?first start to last end ([\d.]+) ms')
 AB = re.compile(r'\[ab\] phase (\d+) (\S+): (\d+) frames, GPU p50 ([\d.]+) / p90 ([\d.]+) / mean ([\d.]+) ms, frame p50 ([\d.]+) / p90 ([\d.]+) / mean ([\d.]+) ms'
-                r'(?:; per frame: attachments load ([\d.]+) MB store ([\d.]+) MB, passes ([\d.]+))?')
+                r'(?:; per frame: attachments load ([\d.]+) MB store ([\d.]+) MB, passes ([\d.]+)(?:, draws ([\d.]+), submit ([\d.]+) M instructions / CPU ([\d.]+) ms)?)?')
 
 # MTLPixelFormat values the profile prints (fmt <colour 0>/<depth or stencil>; 0 = none)
 MTL_FORMATS = {
@@ -131,7 +131,8 @@ def parse_ab(lines):
         g = m.groups()
         out.append({'phase': int(g[0]), 'config': g[1], 'frames': int(g[2]), 'gpu_p50': float(g[3]), 'gpu_p90': float(g[4]), 'gpu_mean': float(g[5]),
                     'frame_p50': float(g[6]), 'frame_p90': float(g[7]), 'frame_mean': float(g[8]),
-                    'load_mb': float(g[9]) if g[9] else None, 'store_mb': float(g[10]) if g[10] else None, 'passes': float(g[11]) if g[11] else None})
+                    'load_mb': float(g[9]) if g[9] else None, 'store_mb': float(g[10]) if g[10] else None, 'passes': float(g[11]) if g[11] else None,
+                    'draws': float(g[12]) if g[12] else None, 'sub_minstr': float(g[13]) if g[13] else None, 'sub_cpu_ms': float(g[14]) if g[14] else None})
     return out
 
 
@@ -144,7 +145,7 @@ def ab_summary(phases, skip=1):
     res = collections.OrderedDict()
     for cfg, ps in by.items():
         r = {'phases': len(ps)}
-        for k in ('gpu_p50', 'gpu_p90', 'gpu_mean', 'frame_p50', 'frame_p90', 'frame_mean', 'load_mb', 'store_mb', 'passes'):
+        for k in ('gpu_p50', 'gpu_p90', 'gpu_mean', 'frame_p50', 'frame_p90', 'frame_mean', 'load_mb', 'store_mb', 'passes', 'draws', 'sub_minstr', 'sub_cpu_ms'):
             v = [p[k] for p in ps if p[k] is not None]
             r[k] = statistics.median(v) if v else None
         res[cfg] = r
@@ -191,15 +192,16 @@ def main(argv=None):
         if not phases: print('no [ab] lines (DM_AB=<frames> with a switch set to ab)', file=sys.stderr); return 1
         res = ab_summary(phases, a.ab_skip)
         print(f'{len(phases)} phases; medians per configuration (first {a.ab_skip} left out):')
-        print(f'  {"configuration":32s} {"phases":>6s} {"GPU p50":>8s} {"GPU p90":>8s} {"frame p50":>9s} {"frame p90":>9s} {"load MB":>8s} {"store MB":>8s} {"passes":>7s}')
+        print(f'  {"configuration":32s} {"phases":>6s} {"GPU p50":>8s} {"GPU p90":>8s} {"frame p50":>9s} {"frame p90":>9s} {"load MB":>8s} {"store MB":>8s} {"passes":>7s} {"draws":>7s} {"submit M":>8s} {"submit ms":>9s}')
         f1 = lambda v, w=8: f'{v:{w}.2f}' if v is not None else ' ' * (w - 1) + '-'
         for cfg, r in res.items():
-            print(f'  {cfg:32s} {r["phases"]:6d} {f1(r["gpu_p50"])} {f1(r["gpu_p90"])} {f1(r["frame_p50"], 9)} {f1(r["frame_p90"], 9)} {f1(r["load_mb"])} {f1(r["store_mb"])} {f1(r["passes"], 7)}')
+            print(f'  {cfg:32s} {r["phases"]:6d} {f1(r["gpu_p50"])} {f1(r["gpu_p90"])} {f1(r["frame_p50"], 9)} {f1(r["frame_p90"], 9)} {f1(r["load_mb"])} {f1(r["store_mb"])} {f1(r["passes"], 7)} {f1(r["draws"], 7)} {f1(r["sub_minstr"])} {f1(r["sub_cpu_ms"], 9)}')
         base = res.get('base')
         if base:
             for cfg, r in res.items():
                 if cfg == 'base': continue
-                print(f'  {cfg} - base: GPU p50 {r["gpu_p50"] - base["gpu_p50"]:+.2f} ms, frame p50 {r["frame_p50"] - base["frame_p50"]:+.2f} ms')
+                print(f'  {cfg} - base: GPU p50 {r["gpu_p50"] - base["gpu_p50"]:+.2f} ms, frame p50 {r["frame_p50"] - base["frame_p50"]:+.2f} ms'
+                      + (f', submit {r["sub_minstr"] / r["draws"] * 1e6 - base["sub_minstr"] / base["draws"] * 1e6:+.0f} instructions a draw' if r['draws'] and base['draws'] else ''))
         return 0
 
     frames, flines = parse(lines)

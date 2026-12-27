@@ -92,6 +92,18 @@ class GpuProf(unittest.TestCase):
         self.assertEqual(r['base']['phases'], 2); self.assertAlmostEqual(r['base']['gpu_p50'], 7.1); self.assertAlmostEqual(r['BARRIER']['gpu_p50'], 7.25)
         self.assertEqual(r['base']['passes'], 150.0)
 
+    def test_ab_submit_work(self):
+        line = ('[ab] phase %d %s: 90 frames, GPU p50 9.00 / p90 10.00 / mean 9.10 ms, frame p50 33.30 / p90 34.00 / mean 33.40 ms; per frame: attachments load 300 MB store 200 MB, '
+                'passes 130.0, draws 2000, submit %s M instructions / CPU 9.500 ms; yield back-off 0:0 \u00b5s')
+        phases = gpuprof.parse_ab([line % (1, 'ARGS_PASS', '34.00'), line % (2, 'base', '40.00')])
+        r = gpuprof.ab_summary(phases)
+        self.assertEqual((r['base']['draws'], r['base']['sub_minstr'], r['base']['sub_cpu_ms'], r['ARGS_PASS']['sub_minstr']), (2000.0, 40.0, 9.5, 34.0))
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'log.txt'); out = io.StringIO()
+            with open(p, 'w', encoding='utf-8') as f: f.write('\n'.join(line % (i, c, v) for i, c, v in ((0, 'base', '40.00'), (1, 'ARGS_PASS', '34.00'), (2, 'base', '40.00'))))
+            with contextlib.redirect_stdout(out): gpuprof.main([p, '--ab'])
+        self.assertIn('submit -3000 instructions a draw', out.getvalue())
+
     def test_timeline_separates_restarted_encoder_numbers(self):
         a, b = self.frames[600][:2]
         out = io.StringIO()
