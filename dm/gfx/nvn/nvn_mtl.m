@@ -13452,7 +13452,11 @@ int mtl_sw_on(int mode) { return sw_on(mode); }
 enum { AB_MAXF = 4096 };
 static float g_ab_gpu[AB_MAXF], g_ab_fr[AB_MAXF]; static int g_ab_nf; static long g_ab_ph = -1; static uint64_t g_ab_bw0[2], g_ab_pass0, g_ab_f0;
 static uint64_t g_ab_sub0[3], g_ab_sub1[3];   // the submit thread's instructions and CPU time, and the draws, at the same moments
+#ifdef nvn_game_fps   // a test that takes hle_nvn.c into the same unit renames that default of this file (one unit holds one definition only); the others then stand back for hle_nvn.c's own
+void nvn_sub_totals(uint64_t *instr, uint64_t *cpu_ns);
+#else
 __attribute__((weak)) void nvn_sub_totals(uint64_t *instr, uint64_t *cpu_ns) { *instr = *cpu_ns = 0; }   // hle_nvn.c; graphics tests have no submit thread
+#endif
 static uint64_t g_ab_bw1[2], g_ab_pass1, g_ab_f1;   // the counters at the switch to the current phase (taken in ab_frame), copied to *0 when the previous phase is reported
 static int flt_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
 static void ab_frame(uint64_t f) {   // frame f begins (mtl_set_frame): the phase follows the frame number
@@ -43891,7 +43895,9 @@ static int fg_shed_on(void) { static int v = -1; if (v < 0) { const char *e = ge
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
 static nvn_relief g_relief; static _Atomic int g_relief_can;
 int mtl_relief_can(void) { return atomic_load_explicit(&g_relief_can, memory_order_relaxed); }   // whether a smaller size can be asked for (hle_nvn.c rt_recover_on)
+#ifndef nvn_game_fps   // as at nvn_sub_totals
 __attribute__((weak)) int nvn_rt_small_picture(void) { return 0; }   // hle_nvn.c: a thread whose clock collapsed asks for the smallest size for a while (DM_RT_RECOVER=2, both)
+#endif
 static int relief_tick(int drop) {   // one present; 1: the size changed
     static int on = -1; static uint64_t up_last; static int idle, said;
     if (on < 0) { const char *e = getenv("DM_RENDER_RELIEF"); on = e && !strcmp(e, "1") && dm_fps_state; float s = 0;
