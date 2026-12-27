@@ -106,11 +106,12 @@ potato	DM_RENDER_SCALE=0.25,DM_FRAMEGEN_SCALE=0.5,DM_PSO_WARM_ONLY=1,DM_NVN_ALIA
 # a drawn picture on the screen 78 ms after the game made it (median), sooner than with the steady 30 alone (100)
 # DM_PSO_KEEP is the count in the first line of pso_manifest.tsv.gz: those rows are built before the first frame and stay in memory (1.4 GB there). DM_PSO_NOWAIT_MS=12: a frame waits
 # that long for a pipeline still missing, then leaves the draw out until it is built, where the default 50 is a frame and a half
+# DM_RENDER_RELIEF=1: where frames keep dropping (Castle Town) the 3D picture goes from 0.75 to 0.625, then 0.5, and back after 20 s in time (nvn_relief.h); not measured on a phone yet
 # DM_RT_RECOVER stays off: DM_FRAME_WG, which also asks iOS for the fast cores, made this phone's GPU take 2 to 3 times as long, and a trial watches only the CPU's clock
 # One Metal queue: the game's compute queue waits for its graphics queue and the other way round several times a frame, so a second queue overlaps nothing and only adds the waits
 # (upstream PR #4477 on an M4: GPU p90 16.85 -> 14.51 ms on one queue, 13 of 13 phases). Fixed here rather than measured at run time as that PR does: at a held 30 fps an iPhone
 # lowers the GPU clock until the work fills the frame, so GPU times of two trials do not compare
-ios_env	DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4 DM_TV_DOCKED=0 DM_OPMODE=0 DM_FRAME_MODE=2 DM_NVN_MTLQ2=0 DM_PSO_KEEP=22857 DM_PSO_NOWAIT_MS=12
+ios_env	DM_QOS_MAP=1 DM_QOS_EDGES=45,59 DM_NVN_TEX_MIP_LEVELS=2 DM_NVN_PASS_SPLIT=0 DM_NVN_ANISO_MAX=4 DM_TV_DOCKED=0 DM_OPMODE=0 DM_FRAME_MODE=2 DM_NVN_MTLQ2=0 DM_RENDER_RELIEF=1 DM_PSO_KEEP=22857 DM_PSO_NOWAIT_MS=12
 # kid-with-sword-remake L8: with a mod on, the game reads no input for the first 660 presented frames (about 20-25 s from start; a "Getting ready" banner on iPhone). A mod's
 # piece of Link set up before about frame 600 is never drawn that session (the Goku mod, 23 launches: every setup at frame 589 or earlier invisible, at 680 or later drawn; the
 # game's reason not found), and a save cannot be loaded before the hold ends, so the setup lands after it. Without mods there is no hold. DM_MOD_INPUT_HOLD=<frames> overrides

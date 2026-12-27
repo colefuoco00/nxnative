@@ -530,6 +530,7 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
 #include "nvn_stand.h"
 #include "nvn_keep.h"
 #include "nvn_fg_size.h"
+#include "nvn_relief.h"
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
@@ -43608,6 +43609,29 @@ static _Atomic int g_fg_shed; static int g_fg_resume = 30; static uint64_t g_fg_
 // itself, rarely got the interpolation back, off 73-81 % of the time; capped at 30 it was on again within about a second and off ~41 % (HookLink issue 3, Tyuv97G)
 // DM_FRAMEGEN_SHED=0: nxnative main's rule instead (every drop shows FG_STEADY presents without their generated frames, and the interpolation always runs): t_framegen's checks
 static int fg_shed_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_SHED"); v = !(e && !strcmp(e, "0")); } return v; }
+// The 3D picture's size while frames keep dropping (DM_RENDER_RELIEF=1, nvn_relief.h): the render scale stub reads the host's scale at state +0x10 every frame, so a new value there
+// takes effect at the game's next view-size update, and MetalFX brings the smaller picture to the same size on the screen; the HUD, drawn after it, stays as sharp. Never over the
+// player's own scale nor under RELIEF_FLOOR. Under g_pq_mu, on the display link's thread
+#define RELIEF_FLOOR 0.5
+__attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
+static nvn_relief g_relief;
+static int relief_tick(int drop) {   // one present; 1: the size changed
+    static int on = -1; static uint64_t up_last; static int idle, said;
+    if (on < 0) { const char *e = getenv("DM_RENDER_RELIEF"); on = e && !strcmp(e, "1") && dm_fps_state; float s = 0;
+        if (on) { memcpy(&s, dm_fps_state + 0x10, sizeof s); nvn_relief_init(&g_relief, s, RELIEF_FLOOR); on = g_relief.steps > 0;
+            MLOG("render relief (DM_RENDER_RELIEF): %s", on ? "the 3D picture is made smaller while frames keep dropping" : "nothing to do at this render scale"); } }
+    if (!on) return 0;
+    // Only presents of the world count: in a menu, a movie or a loading screen nothing goes through the upscaler, and their calm would bring the size back before the busy place is left
+    uint64_t up = __atomic_load_n(&g_up_mfx_n, __ATOMIC_RELAXED); idle = up != up_last ? 0 : idle + 1; up_last = up;
+    if (g_up_mfx_mode && idle > 3) return 0;
+    const int was = g_relief.step; const unsigned gave = g_relief.gave_up;
+    if (!nvn_relief_tick(&g_relief, now_ns(), drop)) return 0;
+    float to = (float)nvn_relief_scale(&g_relief, g_relief.step); uint32_t bits; memcpy(&bits, &to, sizeof bits);
+    __atomic_store_n((uint32_t *)(dm_fps_state + 0x10), bits, __ATOMIC_RELAXED);
+    if (said++ < 200) MLOG("render relief: %s, the 3D picture goes from %.3f to %.3f of the game's size (step %d of %d) at frame %llu", g_relief.gave_up != gave ? "as many frames drop at the smallest size" :
+        g_relief.step > was ? "frames keep dropping" : "calm", nvn_relief_scale(&g_relief, was), to, g_relief.step, g_relief.steps, (unsigned long long)atomic_load(&g_cur_frame));
+    return 1;
+}
 static int fg_resume_cap(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_RESUME"); v = e && atoi(e) >= 10 ? atoi(e) : 30; if (v > 300) v = 300; } return v; }
 static void fg_owe_clear_locked(void) {
     void *s = g_fg_owe.src; g_fg_owe.src = NULL; g_fg_owed = 0;
@@ -43846,7 +43870,9 @@ static struct timespec link_deadline(uint64_t ns);
         // Behind: older presents were dropped for this one. One newer present waiting is not: with snapshots the game runs a frame ahead of the screen, and taking that
         // as behind paused frame generation for 1,060 of about 2,900 presents of a run that dropped next to no frames (HookLink log 80)
         int behind = ticket > first, late = g_fg_starved, drop = behind || late; g_fg_starved = 0;
-        if (drop) { int again = !fg_shed_on() || (g_fg_last_drop && ticket - g_fg_last_drop <= FG_AGAIN), lasting = nvn_fgs_lasting(&g_fg_drops, ticket); g_fg_need = again ? FG_STEADY : 1; g_fg_last_drop = ticket;
+        // The 3D picture's size goes first (DM_RENDER_RELIEF): frame generation gets lighter or stops only once no smaller size is left to try
+        if (relief_tick(drop)) g_fg_drops = (nvn_fgs_drops){0};
+        if (drop) { int again = !fg_shed_on() || (g_fg_last_drop && ticket - g_fg_last_drop <= FG_AGAIN), lasting = nvn_fgs_lasting(&g_fg_drops, ticket) && !nvn_relief_busy(&g_relief); g_fg_need = again ? FG_STEADY : 1; g_fg_last_drop = ticket;
             int step = atomic_load(&g_fg_step), next = lasting && fg_shed_on() && fg_on() && !atomic_load(&g_fg_shed) ? nvn_fgs_down((double)atomic_load(&g_fg_shown_px), step, fg_fixed_scale(), atomic_load(&g_fg_gpu_avg_us) / 1e3) : -1;
             g_fg_step_calm = 0;
             if (next > 0) {

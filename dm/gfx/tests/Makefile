@@ -295,6 +295,8 @@ t_keep: t_keep.c ../nvn/nvn_keep.h
 	clang -O1 -Wall -o $@ t_keep.c
 t_fg_size: t_fg_size.c ../nvn/nvn_fg_size.h
 	clang -O1 -Wall -o $@ t_fg_size.c
+t_relief: t_relief.c ../nvn/nvn_relief.h
+	clang -O1 -Wall -o $@ t_relief.c
 t_stand: t_stand.c ../nvn/nvn_stand.h
 	clang -O1 -Wall -o $@ t_stand.c
 t_hmap: t_hmap.c ../nvn/nvn_hmap.h
