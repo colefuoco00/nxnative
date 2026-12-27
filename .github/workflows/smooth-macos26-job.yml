@@ -154,7 +154,7 @@ jobs:
           retention-days: 7
 
   sanitizers:
-    if: inputs.job == 'sanitizers'
+    if: inputs.job == 'sanitizers' && !contains(github.event.head_commit.message, '[host-tests only]')   # that mark asks again for the one job no runner took
     outputs:
       ran: ${{ steps.ran.outputs.ran }}
     name: Sanitizers (ASan, UBSan and TSan over the host and CPU texture tests)
@@ -229,7 +229,7 @@ jobs:
           retention-days: 7
 
   build:
-    if: inputs.job == 'build'
+    if: inputs.job == 'build' && !contains(github.event.head_commit.message, '[host-tests only]')   # that mark asks again for the one job no runner took
     outputs:
       ran: ${{ steps.ran.outputs.ran }}
     name: Build check (Mac host, remaining gfx tests)
