@@ -721,6 +721,12 @@ static void file_rule(void) {
     setenv("DM_GUEST_FILE_HOST", "0", 1); assert(!guest_host_margin(pool9));
     unsetenv("DM_GUEST_FILE_HOST");
 
+    // The system's memory work: a line from 64 MB moved in the second, in all kinds together, and none when a counter went back
+    { vm_work_t a = {100, 200, 30, 40, 500}, b = {120, 230, 34, 50, 90}; char w[200] = "";
+      assert(vm_work_said(&a, &b, w, sizeof w) && !strcmp(w, "compressed 20 MB, uncompressed 30 MB, written out 4 MB, read in 10 MB; free 90 MB, 500 MB a second before"));
+      b.in = 49; assert(!vm_work_said(&a, &b, w, sizeof w) && !vm_work_said(&a, &a, w, sizeof w));
+      b.in = 900; b.packed = 99; assert(!vm_work_said(&a, &b, w, sizeof w)); }
+
     // Sound O(1) dirty upper bound: min(opened, hw.memsize), falling back to opened when memsize is 0.
     assert(guest_file_dirty_upper(15 * G, 8 * G) == 8 * G);
     assert(guest_file_dirty_upper(5 * G, 8 * G) == 5 * G);

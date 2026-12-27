@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <mach/mach.h>
 #include <mach/vm_param.h>
+#include <mach/vm_page_size.h>   // vm_kernel_page_size (vm_work_tick)
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>   // the volume's free space with what the system can purge (guest_file_free_important)
 #if TARGET_OS_IPHONE
@@ -255,6 +256,31 @@ static double guest_file_bss_unbacked(double dirty, const char *vec, size_t np, 
     size_t own = 0; for (size_t i = 0; i < np; i++) own += (vec[i] & MINCORE_MODIFIED) != 0;
     double d = dirty - (double)own * pg; return d > 0 ? d : 0;
 }
+// What the whole system did with its memory over the last second, for the frames that something outside the game holds up on the GPU in the seconds after a load (docs/reference/frame-rate.md):
+// pages it compressed, uncompressed, wrote out and read in, from host_statistics64's counters since the start, in MB, and what it has free (counted as nvn_mtl.m's sys_mem does). A line only for a
+// second in which it moved VMW_MIN_MB or more, VMW_LINES of them at most. Read once a second here and not every frame, as the system answers a process that asks often with older figures
+enum { VMW_MIN_MB = 64, VMW_LINES = 1500 };
+typedef struct { uint64_t packed, unpacked, out, in, free; } vm_work_t;
+static int vm_work_said(const vm_work_t *a, const vm_work_t *b, char *s, size_t n) {   // a to b; 0: not worth a line, or a counter that went back
+    if (b->packed < a->packed || b->unpacked < a->unpacked || b->out < a->out || b->in < a->in) return 0;
+    uint64_t p = b->packed - a->packed, u = b->unpacked - a->unpacked, o = b->out - a->out, i = b->in - a->in;
+    if (p + u + o + i < VMW_MIN_MB) return 0;
+    snprintf(s, n, "compressed %llu MB, uncompressed %llu MB, written out %llu MB, read in %llu MB; free %llu MB, %llu MB a second before",
+             (unsigned long long)p, (unsigned long long)u, (unsigned long long)o, (unsigned long long)i, (unsigned long long)b->free, (unsigned long long)a->free);
+    return 1;
+}
+__attribute__((weak)) uint64_t dm_nvn_frame_count(void) { return UINT64_MAX; }   // hle_nvn.c's; this one for the unit tests
+static void vm_work_tick(void) {   // guest_file_thread, every second
+    static vm_work_t was; static int have, lines; static mach_port_t host;
+    vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; char s[200];
+    if (lines >= VMW_LINES) return;
+    if (!host) host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS) { have = 0; return; }
+    uint64_t pg = vm_kernel_page_size;
+    vm_work_t now = {v.compressions * pg >> 20, v.decompressions * pg >> 20, (v.pageouts + v.swapouts) * pg >> 20, (v.pageins + v.swapins) * pg >> 20, ((uint64_t)v.free_count + v.speculative_count) * pg >> 20};
+    if (have && vm_work_said(&was, &now, s, sizeof s)) LOG("[mem] system memory work in the second before frame %llu: %s%s", (unsigned long long)dm_nvn_frame_count(), s, ++lines == VMW_LINES ? " (the last such line)" : "");
+    was = now; have = 1;
+}
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
     uint8_t *gst = g_gf_n ? calloc(g_reserve / pg + 1, 1) : NULL; atomic_store(&g_gf_state, gst);   // guest_file_unbacked; without it every dirty page counts, as before
@@ -264,7 +290,7 @@ static void *guest_file_thread(void *arg) {
     double imp = -1, dirty = -1, unbacked = -1, count_ms = 0, most = -1; unsigned imp_at = 0;   // most: what every page of the guest memory's files could still take (-1: not known)
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
-        sleep(1);
+        sleep(1); vm_work_tick();
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
         int fs_ok = 0, nbss;
