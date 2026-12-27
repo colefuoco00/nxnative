@@ -1,9 +1,9 @@
 #pragma once
 // The 3D picture's size while frames keep dropping (nvn_mtl.m relief_tick, DM_RENDER_RELIEF). Plain C, tested without Metal (t_relief.c).
 // In Ocarina of Time's Castle Town an iPhone 17 Pro ran the game's threads at 1.3-1.7 GHz for stretches (thermal state 1, 30 % on performance cores), so a frame took 14-20 ms to
-// submit instead of 5-8 and came late, with the GPU at 12-22 ms of 33. Asking iOS for the fast cores (DM_FRAME_WG) made that phone's GPU take 2 to 3 times as long: CPU and GPU look to
-// share one power budget. In windows of 1,900 draws a frame and more, runs at render scale 0.5 had a median clock of 4.0 GHz (19 windows) and runs at 0.75 one of 2.3 (23, most of them
-// Castle Town, which no run at 0.5 visited). So a smaller picture should leave the CPU more; not measured on a phone yet.
+// submit instead of 5-8 and came late, with the GPU at 12-22 ms of 33. Those stretches went with pipeline builds and loads, not with the picture's size (frame-rate.md): a smaller
+// picture is not shown to bring the clock back. What it is for is the rest of Castle Town: with submit at 8-9 ms and the GPU at 24-27, 14-24 % of the frames of most windows were on
+// screen one refresh late or more, as the two together fill the 33 ms. Not measured on a phone yet.
 // The size goes down one step when frames keep dropping, and back up after a calm stretch. A step that does not hold makes the next wait longer. When the smallest size drops as
 // many frames as the full one did, the size is not the cause, and the picture goes back to full: the game's own dynamic resolution sat at its floor for nothing in such scenes
 #include <stdint.h>

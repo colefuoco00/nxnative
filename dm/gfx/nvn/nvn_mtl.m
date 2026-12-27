@@ -15769,6 +15769,95 @@ static int progpf_first(NSString *pc) {
 static NvShader *shader_load(NSString *pc, int stage, int layer) {
     return shader_load_z(pc, stage, layer, atomic_load(&g_depth_zero), atomic_load(&g_depth_dev_gen));
 }
+// DM_NVN_LIB_NOWAIT=1 (off by default, on for Ocarina of Time on iOS; needs DM_PSO_NOWAIT): a draw whose program has shaders this run has not loaded yet is skipped while workers load
+// them, as DM_PSO_NOWAIT skips one whose pipeline is built, instead of stopping the submit thread for the load. On an iPhone 17 Pro the first visit to Ocarina of Time's Castle Town
+// spent 6.1 s of the submit thread that way, in 12 frames of 125 to 965 ms, with up to ten pipeline builds in Metal's compiler at the time (one shader: 847 ms).
+// Compute programs are never skipped: a dispatch may write what is read for good. Everything but the load itself runs on the submit thread
+static int pso_nowait_on(void); static uint64_t nw_left_ns(void); static void nw_spend(uint64_t ns); static int hybrid_on(void); static void pull_load(NvShader *vs);
+static int lnw_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_LIB_NOWAIT"); v = e && !strcmp(e, "1") && pso_nowait_on() && !getenv("DM_NVN_CAPTURE");   // a captured frame names every shader it draws with
+        if (v) MLOG("DM_NVN_LIB_NOWAIT=1: a draw whose shaders are not loaded yet is skipped while they are loaded in the background");
+    }
+    return v;
+}
+// By cache key: a LibRun while a worker loads it, the shader once loaded (moved to g_shcache by lnw_take), or a failure marker (the submit thread then loads it itself, for its message)
+@interface LibRun : NSObject { @public uint64_t frame; } @end   // the frame the load began in
+@implementation LibRun @end
+static NSMutableDictionary<NSString *, id> *g_lnw; static NSNumber *g_lnw_failed;
+static pthread_mutex_t g_lnw_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_lnw_cv = PTHREAD_COND_INITIALIZER;
+static int g_prog_must;   // prog_get loads what is missing itself (bind_stages keeps what it gets)
+static _Atomic uint64_t g_lnw_n, g_lnw_ns, g_lnw_max;   // loads done by the workers, their time in all and the longest
+static uint64_t g_lnw_skips;
+static void lnw_start(NSString *pc, NSString *ck, int st, int zero) {
+    static dispatch_queue_t q[4]; static unsigned rr; static dispatch_once_t once;   // four at once: a load waits for the disk or for Metal's compiler more than it computes
+    dispatch_once(&once, ^{ g_lnw_failed = @0;
+        for (int i = 0; i < 4; i++) q[i] = dispatch_queue_create("dm.nvn.shader-nowait", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    uint32_t gen = atomic_load(&g_depth_dev_gen); int pull = st == 0 && hybrid_on(); LibRun *run = [LibRun new]; run->frame = atomic_load(&g_cur_frame);
+    pthread_mutex_lock(&g_lnw_mu); if (!g_lnw) g_lnw = [NSMutableDictionary dictionary]; g_lnw[ck] = run; pthread_mutex_unlock(&g_lnw_mu);
+    progpf_first(ck);
+    dispatch_async(q[rr++ % 4], ^{ @autoreleasepool {
+        uint64_t t0 = bp_now(); NvShader *o = shader_load_z(pc, st, 0, zero, gen);
+        if (o && pull && o->has_pull && !o->layer_out) pull_load(o);   // its pulling entry too, before anything else sees the shader (shader_prefetch_rest)
+        uint64_t dt = bp_now() - t0, m = atomic_load(&g_lnw_max); atomic_fetch_add(&g_lnw_n, 1); atomic_fetch_add(&g_lnw_ns, dt);
+        while (dt > m && !atomic_compare_exchange_weak(&g_lnw_max, &m, dt)) {}
+        pthread_mutex_lock(&g_lnw_mu); g_lnw[ck] = o ? (id)o : (id)g_lnw_failed; pthread_cond_broadcast(&g_lnw_cv); pthread_mutex_unlock(&g_lnw_mu);
+    } });
+}
+static int lnw_running(id v) { return [v isKindOfClass:LibRun.class]; }
+// 0: not asked for; 1: a worker loads it (*now: since this frame); 2: it has been moved to g_shcache; 3: its load failed (forgotten here)
+static int lnw_take(NSString *ck, int *now) {
+    if (!g_lnw) return 0;
+    pthread_mutex_lock(&g_lnw_mu); id v = g_lnw[ck]; int run = lnw_running(v); if (v && !run) [g_lnw removeObjectForKey:ck]; pthread_mutex_unlock(&g_lnw_mu);
+    if (!v) return 0;
+    if (run) { if (now) *now = ((LibRun *)v)->frame == atomic_load(&g_cur_frame); return 1; }
+    if (v == g_lnw_failed) return 3;
+    if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+    if (!g_shcache[ck]) g_shcache[ck] = v;   // the prewarm may have brought it meanwhile (warm_claim)
+    return 2;
+}
+// Waits until no key of ck[0..n) is being loaded any more, `ns` at most (UINT64_MAX: without a limit)
+static void lnw_wait(NSString *__strong *ck, unsigned n, uint64_t ns) {
+    uint64_t t0 = bp_now();
+    pthread_mutex_lock(&g_lnw_mu);
+    for (;;) {
+        unsigned left = 0; for (unsigned i = 0; i < n; i++) left += (unsigned)lnw_running(g_lnw[ck[i]]);
+        if (!left) break;
+        if (ns == UINT64_MAX) { pthread_cond_wait(&g_lnw_cv, &g_lnw_mu); continue; }
+        uint64_t gone = bp_now() - t0; if (gone >= ns) break;
+        struct timespec rel = {(time_t)((ns - gone) / 1000000000ull), (long)((ns - gone) % 1000000000ull)}; pthread_cond_timedwait_relative_np(&g_lnw_cv, &g_lnw_mu, &rel);
+    }
+    pthread_mutex_unlock(&g_lnw_mu);
+}
+// Whether every shader of p is loaded (then in g_shcache, for prog_get_ref); workers are handed those that are not. `draw`: a draw needs it now, so loads begun in this frame are
+// waited for within what is left of its budget (DM_PSO_NOWAIT_MS). Older ones are not: they take longer than that, and every frame until they end would be late for them
+static void shader_prefetch_rest(void);
+static int lnw_ready(const prog_t *p, int draw) {
+    if (!lnw_on() || g_prog_must) return 1;
+    if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+    int zero = program_depth_zero(p); unsigned n = 0; int fresh = 0, old = 0; NSString *ck[6];
+    for (unsigned i = 0; i < p->nstage && i < 6; i++) {
+        uint8_t md[8]; if (!prog_key(p, i, md)) return 1;
+        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]], *stage = shader_stage(k);
+        int st = stage ? stage_of(stage) : -1; if (st < 0 || st >= 5) return 1;   // compute, ray tracing, or not in the package (prog_get_ref's message)
+        NSString *pc = [k stringByAppendingString:@"_b"], *c = shcache_key(pc, st, zero);
+        if (g_shcache[c]) continue;
+        int now = 0, s = lnw_take(c, &now); if (s >= 2) continue;
+        if (!s) { lnw_start(pc, c, st, zero); fresh++; } else if (!now) old++;
+        ck[n++] = c;
+    }
+    if (fresh && draw) shader_prefetch_rest();   // those the rest of the submission binds, at the same time
+    if (n && !old && draw) {
+        uint64_t t0 = bp_now(); lnw_wait(ck, n, nw_left_ns()); uint64_t dt = bp_now() - t0; nw_spend(dt); g_bp_lib_ns += dt;
+        unsigned left = 0; for (unsigned i = 0; i < n; i++) left += lnw_take(ck[i], NULL) == 1;
+        n = left;
+    }
+    if (n && draw) { uint64_t sk = ++g_lnw_skips; if (!(sk & (sk - 1)) && (sk == 1 || sk >= 256))
+        MLOG("draws skipped for a shader being loaded in the background: %llu so far; %llu loads there, %.1f ms each, the longest %.1f ms", (unsigned long long)sk, (unsigned long long)atomic_load(&g_lnw_n),
+             atomic_load(&g_lnw_ns) / 1e6 / (double)MAX(atomic_load(&g_lnw_n), 1ull), atomic_load(&g_lnw_max) / 1e6); }
+    return !n;
+}
 static NvShader *shader_get_z(NSString *pc, int stage, int zero) {
     uint32_t gen = atomic_load(&g_depth_dev_gen);
     NSString *ck = shcache_key(pc, stage, zero);
@@ -15778,7 +15867,10 @@ static NvShader *shader_get_z(NSString *pc, int stage, int zero) {
         if (stage == 0 && o->vs_dev_gen != gen) { o->vs_dev_gen = gen; atomic_fetch_add(&g_vs_loaded, 1); }
         return o;
     }
-    uint64_t bt = bp_now(); o = shader_load_z(pc, stage, 0, zero, gen);
+    uint64_t bt = bp_now();
+    if (lnw_on() && lnw_take(ck, NULL) == 1) { lnw_wait(&ck, 1, UINT64_MAX); lnw_take(ck, NULL); }   // a worker loads it already
+    if ((o = g_shcache[ck])) { if (stage == 0 && o->vs_dev_gen != gen) { o->vs_dev_gen = gen; atomic_fetch_add(&g_vs_loaded, 1); } }
+    else o = shader_load_z(pc, stage, 0, zero, gen);
     if (!o) return nil;
     progpf_first(ck);
     g_shcache[ck] = o;
@@ -15881,6 +15973,7 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
     if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
     if (have) { g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have; return (__bridge void *)have; }
     shmap_load();
+    if (!lnw_ready(p, 0)) return NULL;   // its shaders are being loaded in the background: a look-ahead does without it, a draw asks again (prog_get_draw)
     NvProg *o = [NvProg new];
     int zero = program_depth_zero(p);
     for (unsigned i = 0; i < p->nstage; i++) {
@@ -19060,9 +19153,9 @@ static const prog_t *bind_stages(const prog_t *p, int stages) {
     // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
     if (&cp[i] == S.prog) i = next++ % NCMP;
     if (cp[i].serial) prog_serial_del(cp[i].serial);
-    NvProg *o = [NvProg new];
+    NvProg *o = [NvProg new]; g_prog_must++;
     for (int st = 0; st < 5; st++) { ck[i][st] = S.bst[st]; cs[i][st] = S.bst[st] ? S.bst[st]->serial : 0; if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]); o->sh[st] = src ? src->sh[st] : nil; } }
-    prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
+    g_prog_must--; prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
     memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); prog_serial_put(cp[i].serial, o);
     { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
     return &cp[i];
@@ -19075,6 +19168,12 @@ static void prog_resolve(void) {
     const prog_t *np = bind_stages(NULL, 0); if (np == S.prog) return;
     S.prog = np; PSO_DIRTY_PROG();
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
+}
+// For a draw whose program prog_get does not have yet (DM_NVN_LIB_NOWAIT): once more, now waiting for the loads that began in this frame. NULL: the draw is skipped. A draw that only
+// writes data (rasterizer discard, transform feedback) is not: what it writes may be read for good, as a dispatch's
+static void *prog_get_draw(const prog_t *p) {
+    int must = S.rast_discard || S.tf_on; if (!must && !lnw_ready(p, 1)) return NULL;
+    g_prog_must += must; void *r = prog_get_ref(p); g_prog_must -= must; return r;
 }
 static inline void state_restore_caches(void) {
     args_dirty_all(); cbsize_dirty_all(); fbc_gen_bump();
@@ -23588,6 +23687,7 @@ static uint64_t nw_left_ns(void) {
     if (f != g_nw_frame) { g_nw_frame = f; g_nw_spent = 0; }
     return g_nw_spent < budget ? budget - g_nw_spent : 0;
 }
+static void nw_spend(uint64_t ns) { g_nw_spent += ns; }   // after nw_left_ns, which starts a new frame's count
 // With DM_PSO_NOWAIT, whether a compile 0 call for d's base returns at once: the base is made or known missing, or its archive lookup, run on a worker, ends within what is left of the
 // frame's wait. 0: it still runs, the draw does without it and asks again at its next frame. The lookup reads the pipeline from the disk: made here, or waited for without a limit while
 // a prediction's worker made it, it held the submit thread 90 ms for two pipelines on an iPhone 17 Pro (Ocarina of Time), in no count of the long-frame line. Submit thread
@@ -24154,8 +24254,10 @@ static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvS
         });
         v = NSNull.null;
     }
-    uint64_t left = nw_left_ns();
-    if (v == NSNull.null && left) {   // wait for it within what is left of this frame's budget
+    // Wait for it within what is left of this frame's budget, but only when it has just begun. One begun in an earlier frame takes longer than that, and waiting for it again cost each
+    // frame its whole budget until it ended: 24 of the 75 frames over 41 ms of a first visit to Ocarina of Time's Castle Town had such a wait of 12 ms (iPhone 17 Pro, builds of seconds)
+    uint64_t left = *fresh ? nw_left_ns() : 0;
+    if (v == NSNull.null && left) {
         uint64_t t0 = bp_now(), until = t0 + left;
         struct timeval tv; gettimeofday(&tv, NULL);
         uint64_t wall = (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_usec * 1000ull + left;
@@ -32037,7 +32139,9 @@ static void shader_prefetch_rest(void) {
             [seen addObject:ck]; [keys addObject:lk]; [ckeys addObject:ck]; [stages addObject:@(st)]; [depths addObject:@(zero)];
         }
     }
-    NSUInteger n = keys.count; if (n < 2) return;   // one alone loads as fast where its draw needs it
+    NSUInteger n = keys.count;
+    if (lnw_on()) { for (NSUInteger i = 0; i < n; i++) if (!lnw_take(ckeys[i], NULL)) lnw_start(keys[i], ckeys[i], stages[i].intValue, depths[i].intValue); return; }   // by the workers, without waiting
+    if (n < 2) return;   // one alone loads as fast where its draw needs it
     uint64_t t0 = bp_now(); int hy = hybrid_on();
     NSMutableArray *res = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [res addObject:NSNull.null];
     dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool {
@@ -37274,6 +37378,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     __unsafe_unretained NvProg *bound_pr = nil;
     if (!g_geo_program && S.prog) {
         bound_pr = PROG_GET(S.prog);
+        if (__builtin_expect(!bound_pr, 0) && !(bound_pr = (__bridge NvProg *)prog_get_draw(S.prog))) { PD("Z %llu draw skipped: its shaders are being loaded", g_stat_pass + !g_enc); return; }
         if (!g_wl.on && wl_wanted(bound_pr, dw, di) && wl_draw(bound_pr, dw, di)) return;   // lines wider than a pixel (nvn_wline.inc)
         if (!g_pvm.on && !g_wl.on && pv_mesh_wanted(bound_pr, dw, di) && pv_mesh_draw(bound_pr, dw, di)) return;   // pre-Apple10 LDTRAM per-vertex mesh fallback (nvn_pv_mesh.inc)
         if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc

@@ -11,10 +11,11 @@ static double feed(nvn_rt *r, uint64_t *f, uint64_t *cpu, int n, double ms, doub
     return got;
 }
 
+static double gpu = 14;   // the GPU's ms a frame meanwhile
 // n frames of mcyc M cycles at ghz, one sample each at 30 fps; returns how many of them asked for the nearer deadline
 static int run(nvn_rt_rec *c, uint64_t *now, int n, double mcyc, double ghz, int ok) {
     int on = 0;
-    for (int i = 0; i < n; i++) { *now += 33333333; on += nvn_rt_recover(c, *now, (uint64_t)(mcyc / ghz * 1e6), (uint64_t)(mcyc * 1e6), 1, 33.3, ok); }
+    for (int i = 0; i < n; i++) { *now += 33333333; on += nvn_rt_recover(c, *now, (uint64_t)(mcyc / ghz * 1e6), (uint64_t)(mcyc * 1e6), 1, 33.3, ok, gpu); }
     return on;
 }
 
@@ -25,7 +26,8 @@ int main(void) {
         int on = 0; for (int i = 0; i < 7; i++) on += run(&c, &now, 300, ok[i][0], ok[i][1], 1);
         check(!on, "clocks of 2.88-4.04 GHz under real work are left alone");
         check(!run(&c, &now, 300, 1.44, 2.37, 1), "a low clock with little to do is left alone");
-        nvn_rt_rec d = c; uint64_t dn = now; check(run(&d, &dn, 300, 17.15, 1.91, 1) > 0, "17 M cycles a frame at 1.91 GHz is a collapse");
+        nvn_rt_rec d = c; uint64_t dn = now; check(!run(&d, &dn, 300, 17.15, 1.91, 1), "17 M cycles a frame at 1.91 GHz, 9 ms, still comes in time and is left alone");
+        d = c; dn = now; check(run(&d, &dn, 300, 23.0, 1.41, 1) > 0, "23 M cycles at 1.41 GHz, 16 ms (Castle Town), is a collapse");
         d = c; dn = now; on = run(&d, &dn, 300, 24.54, 1.64, 1);
         check(on > 25 && on < 35 && d.failed == 1 && !d.on, "a trial that brings no more clock ends after a second");
         check(!run(&d, &dn, 1200, 24.54, 1.64, 1), "and is not repeated for 40 s");
@@ -36,6 +38,18 @@ int main(void) {
         check(run(&d, &dn, 300, 24.54, 3.6, 1) < 100 && !d.on && !d.failed, "and ends after 10 s");
         run(&d, &dn, 30, 24.54, 1.64, 1); check(d.on && d.hold == 2 * RT_REC_HOLD_NS, "a clock that falls again soon after is held twice as long");
         check(!run(&d, &dn, 1, 24.54, 1.64, 0) && !d.on, "a hot phone or Low Power Mode ends it at once");
+        // the GPU
+        d = c; dn = now; gpu = 26; run(&d, &dn, 60, 17, 4.0, 1); check(!run(&d, &dn, 600, 24.54, 1.64, 1) && !d.trials, "no trial while the GPU itself needs 26 ms of 33");
+        gpu = 14; check(run(&d, &dn, 60, 24.54, 1.64, 1) > 0, "one begins once the GPU has room");
+        d = c; dn = now; gpu = 14; run(&d, &dn, 30, 24.54, 1.64, 1); check(d.on && d.gpu0 > 13 && d.gpu0 < 15, "a trial begins with the GPU at 14 ms");
+        gpu = 24; check(run(&d, &dn, 240, 24.54, 3.6, 1) == 240, "a GPU at 24 ms, as on the fast cores in play, does not end it");
+        d = c; dn = now; gpu = 14; run(&d, &dn, 30, 24.54, 1.64, 1); gpu = 35; on = run(&d, &dn, 300, 24.54, 3.6, 1);
+        check(on > 2 && on < 20 && d.gpu_slow == 1 && !d.on, "a GPU that takes 2.5 times as long ends it within 20 frames, though the clock came back");
+        gpu = 14; check(!run(&d, &dn, 1500, 24.54, 1.64, 1), "and the next is not before 50 s have passed");
+        for (on = 0; on < 600 && !d.on; on++) run(&d, &dn, 1, 24.54, 1.64, 1);
+        check(d.on, "but within 70");
+        gpu = 35; run(&d, &dn, 60, 24.54, 3.6, 1); gpu = 14; check(d.gpu_slow == 2 && !d.on && !run(&d, &dn, 3300, 24.54, 1.64, 1), "after a second one the wait is twice as long");
+        d = (nvn_rt_rec){0}; gpu = -1; dn = now; run(&d, &dn, 60, 17, 4.0, 1); check(!run(&d, &dn, 600, 24.54, 1.64, 1), "without a GPU time there is no trial"); gpu = 14;
     }
     {   nvn_rt r = {0}; uint64_t f = 10, cpu = 0; nvn_rt_sample(&r, f, cpu, 33.3);
         check(feed(&r, &f, &cpu, RT_WIN - 1, 10, 33.3) == 0, "nothing is declared before a whole window of frames");

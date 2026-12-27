@@ -3631,12 +3631,14 @@ static int rt_recover_on(void) {
     long ph = mtl_ab_phase_now(); return ph >= 0 && (ph & 1);
 }
 static void rt_recover_tick(rt_thr *t, uint64_t d_cpu, uint64_t d_cyc, uint64_t frames, uint64_t period_ns) {
-    unsigned failed = t->rec.failed; int was = t->tight, ok = rt_recover_on() && period_ns >= 25000000ull && dm_thermal_now() <= 1 && !dm_low_power_now();
-    t->tight = nvn_rt_recover(&t->rec, now_ns(), d_cpu, d_cyc, frames, period_ns / 1e6, ok);
+    unsigned failed = t->rec.failed, slow = t->rec.gpu_slow; int was = t->tight, ok = rt_recover_on() && period_ns >= 25000000ull && dm_thermal_now() <= 1 && !dm_low_power_now();
+    uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed); double gpu = ok && f >= 8 ? mtl_gpu_ms(f - 8) : -1;   // 8 frames late: completed by then
+    t->tight = nvn_rt_recover(&t->rec, now_ns(), d_cpu, d_cyc, frames, period_ns / 1e6, ok, gpu);
     if (t->tight == was) return;
     static _Atomic int nl; if (atomic_fetch_add(&nl, 1) >= 60) return;
-    if (t->tight) LOG("[nvn] clock recovery: %s at %.2f GHz (best %.2f), %.2f ms / %.1f M cycles a frame: declares half the period (trial %u)", t->name, t->rec.ghz, t->rec.peak, t->rec.ms, t->rec.mcyc, t->rec.trials);
-    else LOG("[nvn] clock recovery: %s back to the whole period at %.2f GHz (%s)", t->name, t->rec.ghz, !ok ? "off, hot, Low Power Mode or another frame rate" : t->rec.failed != failed ? "the trial brought no more clock; the next in 60 s at the earliest" : "held");
+    if (t->tight) LOG("[nvn] clock recovery: %s at %.2f GHz (best %.2f), %.2f ms / %.1f M cycles a frame, GPU %.1f ms: declares half the period (trial %u)", t->name, t->rec.ghz, t->rec.peak, t->rec.ms, t->rec.mcyc, t->rec.gpu, t->rec.trials);
+    else LOG("[nvn] clock recovery: %s back to the whole period at %.2f GHz, GPU %.1f ms (%s)", t->name, t->rec.ghz, t->rec.gpu, !ok ? "off, hot, Low Power Mode or another frame rate" :
+             t->rec.gpu_slow != slow ? "the GPU took longer for it; the next in 60 s at the earliest, later each time" : t->rec.failed != failed ? "the trial brought no more clock; the next in 60 s at the earliest" : "held");
 }
 // On the thread itself, before each piece of its work: one sample a presented frame (its CPU and cycles, its priority), and the declaration when the period or the need moved
 static void rt_tick(rt_thr *t, uint64_t period_ns) {
