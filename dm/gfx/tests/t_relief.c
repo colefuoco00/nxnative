@@ -57,6 +57,19 @@ int main(void) {
     CHECK(!run(&r, NVN_RLF_SETTLE - 1, 1) && !r.step, "a load's late frames change nothing");
     int c = 0; for (int i = 0; i < 40; i++) { now += 600000000ull; c += nvn_relief_tick(&r, now, 1); } CHECK(!c && !r.step, "nor do single long waits");
     CHECK(until(&r, 300, 9) && r.step == 1, "but frames that keep dropping after it do");
+
+    // The smallest size asked for, as a trial for a collapsed CPU clock
+    nvn_relief_init(&r, 0.75, 0.5); run(&r, 1000, 0);
+    CHECK(nvn_relief_ask(&r, 1) && nvn_relief_shown(&r) == 2 && !r.step, "asked: the smallest size at once");
+    CHECK(!nvn_relief_ask(&r, 1), "asked again: nothing changes");
+    CHECK(!run(&r, 300, 3) && !r.step && !r.downs, "drops meanwhile do not count");
+    CHECK(!nvn_relief_busy(&r), "and frame generation need not wait for a smaller size");
+    CHECK(nvn_relief_ask(&r, 0) && nvn_relief_shown(&r) == 0, "no longer asked: the player's size again");
+    CHECK(!run(&r, NVN_RLF_SETTLE - 1, 1) && !r.step, "whose first frames are not judged");
+    CHECK(until(&r, 300, 9) && r.step == 1, "frames that keep dropping then make it smaller as before");
+    CHECK(nvn_relief_ask(&r, 1) && nvn_relief_shown(&r) == 2 && nvn_relief_ask(&r, 0) && nvn_relief_shown(&r) == 1, "asked at a smaller size: that size comes back");
+    until(&r, 600, 9); CHECK(r.step == 2 && !nvn_relief_ask(&r, 1) && !nvn_relief_ask(&r, 0), "at the smallest size there is nothing to change");
+    nvn_relief_init(&r, 0.5, 0.5); CHECK(!nvn_relief_ask(&r, 1) && nvn_relief_shown(&r) == 0, "nor with no smaller size");
     printf("t_relief: %d checks, %d failed\n", n, bad);
     return bad != 0;
 }

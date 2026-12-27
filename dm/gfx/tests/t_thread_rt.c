@@ -50,6 +50,22 @@ int main(void) {
         check(d.on, "but within 70");
         gpu = 35; run(&d, &dn, 60, 24.54, 3.6, 1); gpu = 14; check(d.gpu_slow == 2 && !d.on && !run(&d, &dn, 3300, 24.54, 1.64, 1), "after a second one the wait is twice as long");
         d = (nvn_rt_rec){0}; gpu = -1; dn = now; run(&d, &dn, 60, 17, 4.0, 1); check(!run(&d, &dn, 600, 24.54, 1.64, 1), "without a GPU time there is no trial"); gpu = 14;
+        // two kinds of trial
+        d = c; dn = now; on = run(&d, &dn, 30, 24.54, 1.64, 3); check(d.on && d.kind == RT_REC_NEAR, "with both kinds allowed the nearer deadline is tried first");
+        while (d.on) run(&d, &dn, 1, 24.54, 1.64, 3);
+        for (on = 0; on < 600 && !d.on; on++) run(&d, &dn, 1, 24.54, 1.64, 3);
+        check(d.kind == RT_REC_PICTURE && on > 85 && on < 105, "the smaller picture 3 s after that failed, not a minute");
+        nvn_rt_rec e = d; uint64_t en = dn; on = 0; while (e.on) { run(&e, &en, 1, 24.54, 1.64, 3); on++; }
+        check(on > 55 && on < 65 && e.failed == 2, "it gets 2 s"); check(!run(&e, &en, 1700, 24.54, 1.64, 3) && run(&e, &en, 200, 24.54, 1.64, 3) > 0 && e.kind == RT_REC_NEAR, "after both failed the next waits a minute");
+        gpu = 24; check(nvn_rt_recover(&d, dn += 33333333, 15000000, 24540000, 1, 33.3, 3, gpu) == RT_REC_PICTURE, "the call says which kind is running");
+        run(&d, &dn, 400, 24.54, 3.6, 3); gpu = 14; check(!d.on && d.won[RT_REC_PICTURE] == 1 && d.failed == 1, "a picture trial that worked is held and ends");
+        int near = 0, pic = 0; for (int k = 0; k < 4; k++) { while (!d.on) run(&d, &dn, 1, 24.54, 1.64, 3); near += d.kind == RT_REC_NEAR; pic += d.kind == RT_REC_PICTURE; while (d.on) run(&d, &dn, 1, 24.54, 3.6, 3); run(&d, &dn, 600, 17, 4.0, 3); }
+        check(!near && pic == 4, "from then on the kind that worked is the one used");
+        char seq[7] = ""; for (int k = 0; k < 6; k++) { while (!d.on) run(&d, &dn, 1, 24.54, 1.64, 3); seq[k] = d.kind == RT_REC_NEAR ? 'n' : 'p'; while (d.on) run(&d, &dn, 1, 24.54, 1.64, 3); }
+        check(!strcmp(seq, "ppnpnp"), "until it has failed twice in a row, which gives the other a turn again");
+        d = c; dn = now; run(&d, &dn, 30, 24.54, 1.64, 2); check(d.on && d.kind == RT_REC_PICTURE && nvn_rt_recover(&d, dn += 33333333, 15000000, 24540000, 1, 33.3, 0, 14) == 0 && !d.on, "one kind alone, and a hot phone ends that too");
+        d = c; dn = now; gpu = 14; run(&d, &dn, 20, 24.54, 1.64, 1); run(&d, &dn, 10, 24.54, 3.6, 1); unsigned w1 = d.won[1]; gpu = 35; run(&d, &dn, 60, 24.54, 3.6, 1); gpu = 14;
+        check(w1 == 1 && d.won[1] == 0 && d.tried[1] == 1, "a clock that came at the GPU's cost does not count as one that worked");
     }
     {   nvn_rt r = {0}; uint64_t f = 10, cpu = 0; nvn_rt_sample(&r, f, cpu, 33.3);
         check(feed(&r, &f, &cpu, RT_WIN - 1, 10, 33.3) == 0, "nothing is declared before a whole window of frames");

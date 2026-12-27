@@ -27,7 +27,9 @@ typedef struct {
     uint64_t calm, need, up_at, away_len, last_ns;
     uint64_t j0; int jd; double rate0, rate;   // the drops counted since j0; drops a present before the first step down, and at this size
     unsigned downs, ups, gave_up;
+    int asked;   // the smallest size is shown because the CPU's clock collapsed (nvn_relief_ask)
 } nvn_relief;
+static inline int nvn_relief_shown(const nvn_relief *r) { return r->asked ? r->steps : r->step; }   // the size on the screen: r->step, or the smallest while asked
 static inline double nvn_relief_scale(const nvn_relief *r, int step) { return r->base - NVN_RLF_STEP * step; }
 // base: the player's render scale; floor: the smallest allowed. A scale that is not a fixed one below or at the game's size (0: the game's own dynamic resolution) is left alone
 static inline void nvn_relief_init(nvn_relief *r, double base, double floor) {
@@ -36,13 +38,19 @@ static inline void nvn_relief_init(nvn_relief *r, double base, double floor) {
     while (r->steps < NVN_RLF_MAX && base - NVN_RLF_STEP * (r->steps + 1) >= floor - 1e-6) r->steps++;
 }
 static inline void nvn_relief_moved(nvn_relief *r) { for (int k = 0; k < NVN_RLF_DROPS - 1; k++) r->t[k] = 0; r->calm = 0; r->quiet = r->n + NVN_RLF_SETTLE; r->j0 = r->quiet; r->jd = 0; }
+// The smallest size for a while, whatever the drops say: a trial of whether a lighter GPU brings the CPU's clock back (nvn_rt.h RT_REC_PICTURE). Drops are not judged meanwhile, and the
+// size they led to is shown again after it. Returns 1 when the size shown changed
+static inline int nvn_relief_ask(nvn_relief *r, int on) {
+    if (!r->steps || !!on == r->asked) return 0;
+    const int was = nvn_relief_shown(r); r->asked = !!on; nvn_relief_moved(r); return nvn_relief_shown(r) != was;
+}
 // One present: drop = it came late, or older ones were dropped for it. Returns 1 when the size changed (r->step), else 0
 static inline int nvn_relief_tick(nvn_relief *r, uint64_t now_ns, int drop) {
     if (!r->steps) return 0;
     r->n++;
     int gap = r->last_ns && now_ns > r->last_ns && now_ns - r->last_ns >= NVN_RLF_GAP_NS; r->last_ns = now_ns;
     if (gap) { for (int k = 0; k < NVN_RLF_DROPS - 1; k++) r->t[k] = 0; if (r->quiet < r->n + NVN_RLF_SETTLE) r->quiet = r->n + NVN_RLF_SETTLE; r->j0 = r->quiet; r->jd = 0; return 0; }
-    if (r->n <= r->quiet) return 0;
+    if (r->n <= r->quiet || r->asked) return 0;
     int lasting = 0;
     if (drop) {
         uint64_t was = r->t[r->i]; r->t[r->i] = r->n; r->i = (r->i + 1) % (NVN_RLF_DROPS - 1);
@@ -64,4 +72,4 @@ static inline int nvn_relief_tick(nvn_relief *r, uint64_t now_ns, int drop) {
     return 0;
 }
 // Whether another size is still to be tried or judged, so frame generation, which would stop next, waits for it
-static inline int nvn_relief_busy(const nvn_relief *r) { return r->steps && r->n >= r->away && (r->step < r->steps || r->n < r->quiet + NVN_RLF_JUDGE); }
+static inline int nvn_relief_busy(const nvn_relief *r) { return r->steps && !r->asked && r->n >= r->away && (r->step < r->steps || r->n < r->quiet + NVN_RLF_JUDGE); }

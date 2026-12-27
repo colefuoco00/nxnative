@@ -43878,22 +43878,25 @@ static int fg_shed_on(void) { static int v = -1; if (v < 0) { const char *e = ge
 // player's own scale nor under RELIEF_FLOOR. Under g_pq_mu, on the display link's thread
 #define RELIEF_FLOOR 0.5
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
-static nvn_relief g_relief;
+static nvn_relief g_relief; static _Atomic int g_relief_can;
+int mtl_relief_can(void) { return atomic_load_explicit(&g_relief_can, memory_order_relaxed); }   // whether a smaller size can be asked for (hle_nvn.c rt_recover_on)
+__attribute__((weak)) int nvn_rt_small_picture(void) { return 0; }   // hle_nvn.c: a thread whose clock collapsed asks for the smallest size for a while (DM_RT_RECOVER=2, both)
 static int relief_tick(int drop) {   // one present; 1: the size changed
     static int on = -1; static uint64_t up_last; static int idle, said;
     if (on < 0) { const char *e = getenv("DM_RENDER_RELIEF"); on = e && !strcmp(e, "1") && dm_fps_state; float s = 0;
-        if (on) { memcpy(&s, dm_fps_state + 0x10, sizeof s); nvn_relief_init(&g_relief, s, RELIEF_FLOOR); on = g_relief.steps > 0;
+        if (on) { memcpy(&s, dm_fps_state + 0x10, sizeof s); nvn_relief_init(&g_relief, s, RELIEF_FLOOR); on = g_relief.steps > 0; atomic_store(&g_relief_can, on);
             MLOG("render relief (DM_RENDER_RELIEF): %s", on ? "the 3D picture is made smaller while frames keep dropping" : "nothing to do at this render scale"); } }
     if (!on) return 0;
     // Only presents of the world count: in a menu, a movie or a loading screen nothing goes through the upscaler, and their calm would bring the size back before the busy place is left
     uint64_t up = __atomic_load_n(&g_up_mfx_n, __ATOMIC_RELAXED); idle = up != up_last ? 0 : idle + 1; up_last = up;
     if (g_up_mfx_mode && idle > 3) return 0;
-    const int was = g_relief.step; const unsigned gave = g_relief.gave_up;
-    if (!nvn_relief_tick(&g_relief, now_ns(), drop)) return 0;
-    float to = (float)nvn_relief_scale(&g_relief, g_relief.step); uint32_t bits; memcpy(&bits, &to, sizeof bits);
+    const int was = nvn_relief_shown(&g_relief), was_asked = g_relief.asked; const unsigned gave = g_relief.gave_up;
+    const int moved = nvn_relief_ask(&g_relief, nvn_rt_small_picture()), stepped = nvn_relief_tick(&g_relief, now_ns(), drop);
+    if (!moved && !stepped) return 0;
+    const int now = nvn_relief_shown(&g_relief); float to = (float)nvn_relief_scale(&g_relief, now); uint32_t bits; memcpy(&bits, &to, sizeof bits);
     __atomic_store_n((uint32_t *)(dm_fps_state + 0x10), bits, __ATOMIC_RELAXED);
-    if (said++ < 200) MLOG("render relief: %s, the 3D picture goes from %.3f to %.3f of the game's size (step %d of %d) at frame %llu", g_relief.gave_up != gave ? "as many frames drop at the smallest size" :
-        g_relief.step > was ? "frames keep dropping" : "calm", nvn_relief_scale(&g_relief, was), to, g_relief.step, g_relief.steps, (unsigned long long)atomic_load(&g_cur_frame));
+    if (said++ < 200) MLOG("render relief: %s, the 3D picture goes from %.3f to %.3f of the game's size (step %d of %d) at frame %llu", g_relief.asked != was_asked ? (was_asked ? "the slow clock's trial is over" : "a trial for a collapsed CPU clock") : g_relief.gave_up != gave ? "as many frames drop at the smallest size" :
+        now > was ? "frames keep dropping" : "calm", nvn_relief_scale(&g_relief, was), to, now, g_relief.steps, (unsigned long long)atomic_load(&g_cur_frame));
     return 1;
 }
 static int fg_resume_cap(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_RESUME"); v = e && atoi(e) >= 10 ? atoi(e) : 30; if (v > 300) v = 300; } return v; }

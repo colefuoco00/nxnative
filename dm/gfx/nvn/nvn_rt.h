@@ -49,8 +49,16 @@ static inline double nvn_rt_sample(nvn_rt *r, uint64_t frame, uint64_t cpu_ns, d
 // The GPU is watched too. Another way to ask for the fast cores (DM_FRAME_WG) made an iPhone 17 Pro's GPU take 2 to 3 times as long, CPU and GPU sharing the phone's power, so a trial
 // begins only while the GPU has room (under RT_REC_GPU_ROOM of the period) and ends when the GPU comes near the period (RT_REC_GPU_FULL) and takes clearly longer than before it; the
 // next then waits longer each time. In Castle Town's slow stretches the GPU took 13-16 ms of 33, and in the stretches on the fast cores 23-26
+// That is two states and nothing between: over 135 windows of play the slow ones had the CPU at 0.23-0.31 W and the GPU's frame at a median of 13 ms, the others 0.69-2.5 W and 24 ms, also at
+// thermal state 0. Either the controller takes the CPU's work for not urgent, or the GPU, run fast for frames that reach it late, has the power. So there are two things to try: the
+// nearer deadline (RT_REC_NEAR), and a smaller 3D picture for the while (RT_REC_PICTURE, nvn_mtl.m relief_tick), which leaves the CPU power. With both allowed the one not tried yet
+// comes first, soon after the other failed; then the one that failed fewer times in a row, and at even the one that brought the clock back more often
 #define RT_REC_READ_NS  50000000ull      // CPU time a clock reading covers
+#define RT_REC_NEAR     1   // kinds of trial, a mask of those allowed
+#define RT_REC_PICTURE  2
 #define RT_REC_TRY_NS   1000000000ull    // a trial without more clock ends after this
+#define RT_REC_TRY_PIC_NS 2000000000ull  // of the smaller picture: the game takes the new size at its next frame, and the GPU's clock follows after that
+#define RT_REC_OTHER_NS 3000000000ull    // from a trial that failed to one of the other kind, while that has been tried less often
 #define RT_REC_RETRY_NS 60000000000ull
 #define RT_REC_HOLD_NS  10000000000ull   // the first hold after a trial that worked (doubled up to 8 times this)
 #define RT_REC_WORK     0.4      // of the period: the CPU time a frame a collapsed thread must need. At 1.5-2.2 GHz and 9-11 ms a frame the phone still came in time (0-2 of 300 dropped)
@@ -62,12 +70,27 @@ typedef struct {
     double ghz0; int low, on, worked;   // the clock a trial began at; readings in a row with a collapsed clock; a trial or hold is running, and it brought more clock
     uint64_t t_on, t_off, retry, hold; unsigned trials, failed;
     double gpu, gpu0; unsigned gpu_slow;   // the GPU's ms a frame, smoothed over about 8 frames (0: not known), and as the trial began; trials the GPU ended
+    int kind; unsigned tried[3], won[3], row[3];   // the running trial's kind; by kind: trials, of them those that brought more clock, and failures in a row
 } nvn_rt_rec;
-// One sample (the thread's CPU time, cycles and frames since the last); period_ms: the frame period; ok: neither hot nor in Low Power Mode; gpu_ms: the GPU time of a frame lately
-// completed (under 0: none known). Returns whether to declare the nearer deadline
-static inline int nvn_rt_recover(nvn_rt_rec *c, uint64_t now, uint64_t d_cpu, uint64_t d_cyc, uint64_t d_frames, double period_ms, int ok, double gpu_ms) {
+// The kind the next trial takes, of those allowed
+static inline int nvn_rt_rec_pick(const nvn_rt_rec *c, int kinds) {
+    if ((kinds & 3) != 3) return kinds & 3;
+    const unsigned tn = c->tried[RT_REC_NEAR], tp = c->tried[RT_REC_PICTURE];
+    if (!tn || !tp) return tn ? RT_REC_PICTURE : RT_REC_NEAR;
+    if (c->row[RT_REC_NEAR] != c->row[RT_REC_PICTURE]) return c->row[RT_REC_NEAR] < c->row[RT_REC_PICTURE] ? RT_REC_NEAR : RT_REC_PICTURE;
+    const uint64_t n = (uint64_t)c->won[RT_REC_NEAR] * tp, p = (uint64_t)c->won[RT_REC_PICTURE] * tn;   // won / tried, compared without dividing
+    return n != p ? (n > p ? RT_REC_NEAR : RT_REC_PICTURE) : tp < tn ? RT_REC_PICTURE : RT_REC_NEAR;
+}
+// A trial that failed: when the next may begin
+static inline uint64_t nvn_rt_rec_wait(nvn_rt_rec *c, int kinds, uint64_t wait_ns) {
+    c->row[c->kind]++;
+    const int other = 3 - c->kind; return (kinds & other) && c->tried[other] < c->tried[c->kind] ? RT_REC_OTHER_NS : wait_ns;
+}
+// One sample (the thread's CPU time, cycles and frames since the last); period_ms: the frame period; kinds: the kinds of trial allowed, 0 when hot or in Low Power Mode; gpu_ms: the
+// GPU time of a frame lately completed (under 0: none known). Returns the kind to do now, 0 for none
+static inline int nvn_rt_recover(nvn_rt_rec *c, uint64_t now, uint64_t d_cpu, uint64_t d_cyc, uint64_t d_frames, double period_ms, int kinds, double gpu_ms) {
     if (gpu_ms >= 0) c->gpu = c->gpu > 0 ? c->gpu + (gpu_ms - c->gpu) / 8 : gpu_ms;
-    if (!ok) { if (c->on) c->t_off = now; c->on = c->low = 0; c->cpu = c->cyc = c->frames = 0; return 0; }
+    if (!kinds) { if (c->on) c->t_off = now; c->on = c->low = 0; c->cpu = c->cyc = c->frames = 0; return 0; }
     c->cpu += d_cpu; c->cyc += d_cyc; c->frames += d_frames;
     if (c->cpu >= RT_REC_READ_NS && c->frames) {
         double g = (double)c->cyc / (double)c->cpu; c->ms = (double)c->cpu / 1e6 / (double)c->frames; c->mcyc = (double)c->cyc / 1e6 / (double)c->frames;
@@ -75,20 +98,22 @@ static inline int nvn_rt_recover(nvn_rt_rec *c, uint64_t now, uint64_t d_cpu, ui
         if (g > 0.2 && g < 10) { c->ghz = g; if (g > c->peak) c->peak = g; }
         // little work at a low clock is what the controller is for; collapsed is under 65 % of the best clock with RT_REC_WORK of the period spent
         c->low = c->peak >= 2.5 && c->ghz < 0.65 * c->peak && c->ms >= RT_REC_WORK * period_ms ? c->low + 1 : 0;
-        if (c->on && c->ghz >= 1.25 * c->ghz0) c->worked = 1;
+        if (c->on && !c->worked && c->ghz >= 1.25 * c->ghz0) { c->worked = 1; c->won[c->kind]++; c->row[c->kind] = 0; }
     }
     if (!c->on) {
         if (c->low < 3 || now < c->retry || !(c->gpu > 0 && c->gpu < RT_REC_GPU_ROOM * period_ms)) return 0;
         c->hold = c->t_off && now - c->t_off < RT_REC_HOLD_NS ? (c->hold * 2 < 8 * RT_REC_HOLD_NS ? c->hold * 2 : 8 * RT_REC_HOLD_NS) : RT_REC_HOLD_NS;
         c->on = 1; c->worked = 0; c->ghz0 = c->ghz; c->gpu0 = c->gpu; c->t_on = now; c->trials++;
-        return 1;
+        c->kind = nvn_rt_rec_pick(c, kinds); c->tried[c->kind]++; return c->kind;
     }
     if (c->gpu > RT_REC_GPU_FULL * period_ms && c->gpu > 1.3 * c->gpu0) {   // the CPU's clock came at the GPU's cost
-        c->on = c->low = 0; c->failed++; c->t_off = 0; c->retry = now + (RT_REC_RETRY_NS << (c->gpu_slow < 4 ? c->gpu_slow : 4)); c->gpu_slow++; return 0;
+        c->on = c->low = 0; c->failed++; c->t_off = 0; c->retry = now + nvn_rt_rec_wait(c, kinds, RT_REC_RETRY_NS << (c->gpu_slow < 4 ? c->gpu_slow : 4)); c->gpu_slow++;
+        if (c->worked) c->won[c->kind]--;
+        return 0;
     }
-    if (!c->worked && now - c->t_on >= RT_REC_TRY_NS) { c->on = c->low = 0; c->failed++; c->retry = now + RT_REC_RETRY_NS; c->t_off = 0; }
+    if (!c->worked && now - c->t_on >= (c->kind == RT_REC_PICTURE ? RT_REC_TRY_PIC_NS : RT_REC_TRY_NS)) { c->on = c->low = 0; c->failed++; c->retry = now + nvn_rt_rec_wait(c, kinds, RT_REC_RETRY_NS); c->t_off = 0; }
     else if (c->worked && now - c->t_on >= c->hold) { c->on = c->low = 0; c->t_off = now; }
-    return c->on;
+    return c->on ? c->kind : 0;
 }
 // The computation to declare then (ms): 1.25 x the thread's cycles a frame at 80 % of its best clock
 static inline double nvn_rt_recover_ms(const nvn_rt_rec *c) { double ms = c->peak > 0 ? 1.25 * c->mcyc / (0.8 * c->peak) : 0; return ms < 1 ? 1 : ms; }
