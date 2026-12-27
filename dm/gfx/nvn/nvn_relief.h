@@ -9,13 +9,13 @@
 #include <stdint.h>
 #define NVN_RLF_MAX 4        // sizes below the player's
 #define NVN_RLF_STEP 0.125   // of the game's full size a step: 0.75, 0.625, 0.5
-#define NVN_RLF_DROPS 4      // this many drops within NVN_RLF_WITHIN presents (2 s at 30 fps) are frames that keep dropping
+#define NVN_RLF_DROPS 5      // this many drops within NVN_RLF_WITHIN presents (2 s at 30 fps) are frames that keep dropping. With 4, one late frame in a hundred, by chance, did it in minutes
 #define NVN_RLF_WITHIN 60
 #define NVN_RLF_SETTLE 30    // presents after a change that are not judged: the new size makes its textures
 #define NVN_RLF_JUDGE 150    // presents after that over which a size's drops are counted
 #define NVN_RLF_CALM 600     // calm presents before a step up (20 s at 30 fps), doubled up to CALM_MAX when the last one did not hold
 #define NVN_RLF_CALM_MAX 4800
-#define NVN_RLF_DROP_COST 100   // a drop takes this many calm presents back: a step up needs fewer than one drop in a hundred
+#define NVN_RLF_DROP_COST 50   // a drop takes this many calm presents back: a step up needs fewer than one drop in fifty
 #define NVN_RLF_AWAY 1800    // presents at the full size after the smallest one did not help (a minute), doubled up to AWAY_MAX
 #define NVN_RLF_AWAY_MAX 14400
 #define NVN_RLF_GAP_NS 400000000ull   // no present for this long is a load or a pause; what follows settles first

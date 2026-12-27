@@ -47,6 +47,11 @@ int main(void) {
     for (int i = 1; i <= 2000 && r.gave_up == 1; i++) { now += 33333333; nvn_relief_tick(&r, now, !(i % 6)); }
     CHECK(r.gave_up == 2 && !run(&r, 2 * NVN_RLF_AWAY - 10, 6), "and the next after two minutes");
 
+    // One frame in a hundred late, at any size and at random: the picture stays full nearly all the time, and a step down by chance does not last
+    { uint32_t g = 7; int small = 0; nvn_relief_init(&r, 0.75, 0.5);
+      for (int i = 0; i < 180000; i++) { g = g * 1103515245u + 12345u; now += 33333333; nvn_relief_tick(&r, now, ((g >> 16) & 0x7fff) < 328); small += r.step > 0; }
+      CHECK(small < 180000 / 8 && r.downs < 30, "100 minutes of one late frame in a hundred"); }
+
     // Loads and pauses
     nvn_relief_init(&r, 0.75, 0.5); run(&r, 1000, 0); now += 3000000000ull; nvn_relief_tick(&r, now, 1);
     CHECK(!run(&r, NVN_RLF_SETTLE - 1, 1) && !r.step, "a load's late frames change nothing");
