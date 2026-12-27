@@ -16,6 +16,15 @@
 #define LINK_LATCH_SKIP_GAP 1.35 // callback interval past this share of a period after a latched present counts as a skipped tick (above 144 Hz virtual-tick 1.25; catches 25 and 33.3 ms slips)
 #define LINK_LATCH_SKIP_MAX 0.25 // gaps this long or longer (seconds) are pauses or stalls, not a skipped tick caused by the previous latched present
 
+// Whether a 60 fps target takes the 120 Hz link, a frame every other tick (nvn_mtl.m link_sync): with frame generation (fg), and without it where plain60 allows it and
+// DM_PRESENT_LINK chose no mode (env), on a screen of 120 Hz or more. Never while late30 is set: a 30 fps cap whose late frames are shown at the next vsync also reads as a
+// target of 60 (hle_nvn.c nvn_game_fps), but it is made for the 60 Hz link at frame latency 2, called back 33 ms ahead of the display. On the 120 Hz link the callback came
+// 25 ms ahead: Ocarina of Time on an iPhone 17 Pro, GPU p50 23.5 ms and more, showed 6.6 % of its frames one refresh late there and none at 33 ms.
+static inline int nvn_link_120_for_60(int target, int late30, int fg, int plain60, int env, int screen_hz) {
+    if (target != 60 || late30 || screen_hz < 120) return 0;
+    return fg || (plain60 && !env);
+}
+
 // Actual display-link tick period (seconds) for a link requesting `rate` Hz (30, 60 or 120), with virtual-tick period `vperiod` (> 0 when counting ticks on a higher
 // non-multiple screen, link_range), on a screen whose refresh rate is `screen_hz` (0 = unknown) and variable-refresh flag is `screen_vrr`:
 // - virtual ticks active (vperiod > 0): counted ticks arrive every vperiod seconds;

@@ -44216,11 +44216,11 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     if (vrr_keep_link != vrr_was) { vrr_was = vrr_keep_link; MLOG("display link: %s (frame %llu)", vrr_keep_link ? "120 Hz in fullscreen on a variable-refresh screen (framegen or VRR; DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (window, fixed-rate screen or another frame rate)", (unsigned long long)atomic_load(&g_cur_frame)); }
     if (vrr_keep_link) want = 2;
     // HookLink: 60 fps with frame generation runs the 120 Hz link on a screen that has it, a frame every other tick, so the generated frame has a tick of its own between two presents
-    if (want == 1 && fg_on() && mtl_fps_target() == 60 && front_screen_max_fps() >= 120) want = 2;
+    // (nvn_link_120_for_60 decides both rules; neither is for a 30 fps cap whose late frames are shown at the next vsync, which reads as a target of 60 here)
     // HookLink VX1rc_5: plain 60 fps takes the 120 Hz link too on an iPhone or iPad with a ProMotion screen (not in Low Power Mode, where the screen reads 60), unless DM_PRESENT_LINK chose
     // the mode. On the 60 Hz link a frame that misses its 16.7 ms is held to the next tick and shows at 33.3 ms, as 30 fps; on the 120 Hz link it shows at the next 8.3 ms tick, 25 ms
     // (40 fps). The Mac's fullscreen ProMotion fallback (link_vrr_120) runs the same mode: 59.2 fps, about 2 % of frames up 25 ms. DM_PRESENT_120=0 keeps the 60 Hz link
-    if (want == 1 && !g_present_link_env && link_120_for_60() && mtl_fps_target() == 60 && front_screen_max_fps() >= 120) want = 2;
+    if (want == 1 && nvn_link_120_for_60(mtl_fps_target(), atomic_load(&g_fstep_fine), fg_on(), link_120_for_60(), g_present_link_env, front_screen_max_fps())) want = 2;
     // Active Switch 2 VRR rate in a window (in fullscreen on ProMotion, vrr_keep_link above already holds the 120 Hz link): run the 120 Hz link without touching g_dm_present_link or front_screen_match
     static int gvrr_was; int gvrr = !g_present_link_env && want == 1 && mtl_vrr_fps() > 0 && front_screen_max_fps() >= 120;
     if (gvrr != gvrr_was) { gvrr_was = gvrr; MLOG("display link: %s (frame %llu)", gvrr ? "120 Hz for the game's VRR rate (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (game VRR cleared or screen below 120 Hz)", (unsigned long long)atomic_load(&g_cur_frame)); }

@@ -58,6 +58,13 @@ int main(void) {
     CHECK(NEAR(nvn_link_tick_period(60, 0, 144, 1), T60), "VRR non-multiple screen without virtual ticks keeps 1/rate");
     CHECK(nvn_link_tick_period(0, 0, 60, 0) == 0, "zero rate returns 0");
 
+    // Which 60 fps targets take the 120 Hz link (nvn_link_120_for_60: target, late30, fg, plain60, env, screen_hz)
+    CHECK(nvn_link_120_for_60(60, 0, 1, 0, 0, 120) && nvn_link_120_for_60(60, 0, 1, 1, 1, 120), "60 fps with frame generation takes the 120 Hz link, whatever DM_PRESENT_LINK says");
+    CHECK(nvn_link_120_for_60(60, 0, 0, 1, 0, 120) && !nvn_link_120_for_60(60, 0, 0, 1, 1, 120) && !nvn_link_120_for_60(60, 0, 0, 0, 0, 120), "plain 60 fps takes it unless DM_PRESENT_LINK or DM_PRESENT_120=0 says no");
+    CHECK(!nvn_link_120_for_60(60, 1, 1, 1, 0, 120) && !nvn_link_120_for_60(60, 1, 0, 1, 0, 120), "a 30 fps cap whose late frames are shown at the next vsync stays on the 60 Hz link");
+    CHECK(!nvn_link_120_for_60(60, 0, 1, 1, 0, 60) && !nvn_link_120_for_60(60, 0, 1, 1, 0, 0), "not on a 60 Hz screen or one of unknown rate");
+    CHECK(!nvn_link_120_for_60(30, 0, 1, 1, 0, 120) && !nvn_link_120_for_60(40, 0, 1, 1, 0, 120) && !nvn_link_120_for_60(120, 0, 1, 1, 0, 120), "30, 40 and 120 fps are chosen elsewhere");
+
     // Slow-screen decoupling predicate (nvn_screen_too_slow, nvn_period_hz)
     CHECK(!nvn_screen_too_slow(60, 0) && !nvn_screen_too_slow(60, 60) && !nvn_screen_too_slow(60, 120), "unknown, 60 Hz, and 120 Hz screens are not too slow for 60 fps");
     CHECK(!nvn_screen_too_slow(60, 48) && !nvn_screen_too_slow(60, 50), "48 Hz and 50 Hz screens keep 1:1 display-link pacing");
