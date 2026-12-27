@@ -339,6 +339,7 @@ void mtl_set_samp_pool_n(int n);                           // Sampler descriptor
 void mtl_set_frame(uint64_t f);
 void mtl_ub_present(double iv_ms);   // Same-process alternating measurement (DM_NVN_UB): the present thread reports the actual present interval every frame
 double mtl_gpu_ms(uint64_t f);
+void mtl_side_gpu_take(double *fg_ms, double *present_ms, unsigned *room_mb);   // for the long-frame line: the longest interpolation and present on the GPU since the last call, and the room left in memory
 int mtl_relief_can(void);   // whether the 3D picture can be made smaller for a while (DM_RENDER_RELIEF)
 int nvn_rt_small_picture(void);   // hle_nvn.c: whether a thread whose clock collapsed asks for that now (DM_RT_RECOVER)
 void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms);   // DM_AB phases (nvn_mtl.m)

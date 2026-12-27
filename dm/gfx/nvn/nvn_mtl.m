@@ -43450,9 +43450,20 @@ static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLT
 }
 // The present command buffer's GPU time (its commit feedback: from its first to its last command, the MetalFX scaler and the present pass), every 600 presents as p50 / p95, apart
 // for presents through MetalFX and through the bilinear pass. Under g_pq_mu (the feedback handler)
+static _Atomic uint64_t g_fg_gpu_max_us, g_present_gpu_max_us;   // the longest interpolation and present on the GPU since the long-frame log last took them
+static void side_gpu_max(_Atomic uint64_t *m, double s) { uint64_t us = (uint64_t)(s * 1e6), was = atomic_load(m); while (us > was && !atomic_compare_exchange_weak(m, &was, us)) {} }
+// For the long-frame line (hle_nvn.c), which so tells a frame held up by the host's own other GPU work from one where that work was held up too: both in ms, and the memory the
+// system still leaves the app (MB; 0 on the Mac, which has no such limit)
+void mtl_side_gpu_take(double *fg_ms, double *present_ms, unsigned *room_mb) {
+    *fg_ms = atomic_exchange(&g_fg_gpu_max_us, 0) / 1e3; *present_ms = atomic_exchange(&g_present_gpu_max_us, 0) / 1e3; *room_mb = 0;
+#if TARGET_OS_IPHONE
+    *room_mb = (unsigned)(os_proc_available_memory() >> 20);
+#endif
+}
 static void present_gpu_note(double s, int fx) {
     static double v[2][600]; static int n[2];
     if (!(s > 0 && s < 1)) return;
+    side_gpu_max(&g_present_gpu_max_us, s);
     g_present_gpu_s = g_present_gpu_s > 0 ? g_present_gpu_s * 0.75 + s * 0.25 : s;
     v[fx][n[fx]++] = s * 1e3;
     if (n[fx] < 600) return;

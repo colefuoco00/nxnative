@@ -78,7 +78,7 @@ static void fg_gpu_note(double s, NSUInteger w, NSUInteger h) {
     g_fg_gpu_last = s;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static double v[600]; static int n;
     if (!(s > 0 && s < 1)) return;
-    { uint64_t a = atomic_load(&g_fg_gpu_avg_us), us = (uint64_t)(s * 1e6); atomic_store(&g_fg_gpu_avg_us, a ? (a * 15 + us) / 16 : us); }
+    { uint64_t a = atomic_load(&g_fg_gpu_avg_us), us = (uint64_t)(s * 1e6); atomic_store(&g_fg_gpu_avg_us, a ? (a * 15 + us) / 16 : us); side_gpu_max(&g_fg_gpu_max_us, s); }
     pthread_mutex_lock(&mu);
     v[n++] = s * 1e3;
     if (n == 600) {
