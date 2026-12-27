@@ -14,6 +14,9 @@
 // frame the game presents just after each tick, which waits that tick in the queue, is a standing frame too, and a drain of every frame of a run counted so ends in the latch
 // (LINK_DRAIN_LATCH): the callback that ends it latches its own present, as do the woken callbacks after it. That frame is also the slack that hides a frame that runs a
 // little long, which the latch gives up, so the drain into the latch backs off (below)
+// How far down (keep, DM_PRESENT_DRAIN=2): a frame that stands is also the slack that hides a frame running a little long. An iPhone 17 Pro in Ocarina of Time (30 fps cap, frame
+// generation, a 60 Hz link) showed frames 44, 60 or 79 ms after the game queued them, one step up after a hitch and never down again, 110 s at 79 ms with the game waiting in every
+// acquire. With LINK_DRAIN_KEEP only what stands beyond one 60 Hz tick goes: 79 becomes 62, and 60 stays
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -23,11 +26,13 @@
 #define LINK_DRAIN_SECS 2.0        // how long the frames must have stood before a drain: a hiccup's catch-up frames are not a standing queue yet
 #define LINK_DRAIN_TAKES 30        // and at least this many frames taken in a row
 #define LINK_DRAIN_BLOCKED 0.15    // the acquire must have waited for the link at least this share of a tick (and 2 ms) before each of those frames: the game has room to spare
+#define LINK_DRAIN_KEEP (1.0 / 60)   // seconds of standing left in the queue with DM_PRESENT_DRAIN=2
 #define LINK_DRAIN_LATCH 0x100     // in a request (nvn_link_drain_next's result, beside the ticks): the drain ends in the late latch
 #define LINK_LATCH_KEEP 600        // frames latched in a row after a drain into the latch that count as holding (10 s at 60 fps)
 #define LINK_LATCH_BACK_MAX 4      // the most doublings of LINK_DRAIN_SECS a drain into the latch can ask for (32 s)
 
 typedef struct {
+    double keep;              // seconds of a frame's queue time that are left standing (0: none; LINK_DRAIN_KEEP), with which no drain ends in the latch
     int run;                  // frames taken in a row that waited at least one tick too long in the queue, with the game waiting
     double since, min_age;    // when the run started (seconds), and the shortest queue time in it
     int erun, min_woke;       // with the latch: frames taken in a row that came early after the callback that woke their acquire and were taken at least a tick later, with the
@@ -83,7 +88,7 @@ static inline int nvn_link_drain_next(nvn_link_drain *d, double now, double age,
         else { if (d->held < LINK_LATCH_KEEP && d->back < LINK_LATCH_BACK_MAX) d->back++; d->in = 0; }
     }
     double need = LINK_DRAIN_BLOCKED * tick > 0.002 ? LINK_DRAIN_BLOCKED * tick : 0.002;
-    int good = ok && blocked >= need, as = good ? nvn_link_drain_spare(age, tick) : 0, ls = good ? nvn_link_latch_spare(age, lead, gpu_lead, room, tick) : 0;
+    int good = ok && blocked >= need, as = good ? nvn_link_drain_spare(age - d->keep, tick) : 0, ls = good && d->keep <= 0 ? nvn_link_latch_spare(age, lead, gpu_lead, room, tick) : 0;
     if (as < 1) d->run = 0;
     else if (!d->run++) { d->since = now; d->min_age = age; } else if (age < d->min_age) d->min_age = age;
     if (ls < 1) d->erun = 0;
@@ -93,7 +98,7 @@ static inline int nvn_link_drain_next(nvn_link_drain *d, double now, double age,
         d->run = d->erun = 0; d->drains++; d->entries++; d->in = 1; d->stand = (unsigned)k; d->held = 0;
         return k | LINK_DRAIN_LATCH;
     }
-    int spare = d->run >= LINK_DRAIN_TAKES && now - d->since >= LINK_DRAIN_SECS ? nvn_link_drain_spare(d->min_age, tick) : 0;   // by the frame that waited least
+    int spare = d->run >= LINK_DRAIN_TAKES && now - d->since >= LINK_DRAIN_SECS ? nvn_link_drain_spare(d->min_age - d->keep, tick) : 0;   // by the frame that waited least
     if (spare < 1) return 0;
     d->run = d->erun = 0; d->drains++;   // the frames that stay early after it count again from here, a tick closer to their wake
     return spare;

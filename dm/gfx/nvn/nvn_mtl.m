@@ -43301,6 +43301,16 @@ static int up_mfx_rect(const uint32_t v[4], NSUInteger w, NSUInteger h, NVNcopyR
     if (v[0] > INT_MAX || v[1] > INT_MAX || rw > INT_MAX || rh > INT_MAX || (uint64_t)v[0] + rw > w || (uint64_t)v[1] + rh > h) return 0;
     *r = (NVNcopyRegion){(int)v[0], (int)v[1], 0, (int)rw, (int)rh, 1}; return 1;
 }
+// While DM_RENDER_RELIEF can change the 3D picture's size, a smaller picture goes through a scaler made for a larger box: the content size does it bit for bit (t_upscaler_mfx), and
+// making one more took 28 ms of the submit thread on an iPhone 17 Pro just when frames were late (Ocarina of Time, 1440x810 to 1222x688: frames of 83 and 71 ms). Only for an input
+// that is copied into the scaler's own texture anyway; the game's own texture has to be the scaler's size
+static void up_mfx_roomy(NSUInteger *w, NSUInteger *h, NSUInteger ow, NSUInteger oh, int mode, MTLPixelFormat cf, MTLPixelFormat of) {
+    if (!mtl_relief_can()) return;
+    NSUInteger bw = 0, bh = 0;
+    for (int i = 0; i < UP_MFX_SCALERS; i++) { const NSUInteger *k = g_up_mfx[i].key;
+        if (g_up_mfx[i].sc && !g_up_mfx[i].refused && k[2] == ow && k[3] == oh && k[4] == (NSUInteger)mode && k[5] == (NSUInteger)cf && k[6] == (NSUInteger)of && k[0] >= *w && k[1] >= *h && k[0] * k[1] > bw * bh) { bw = k[0]; bh = k[1]; } }
+    if (bw) { *w = bw; *h = bh; }
+}
 // The dispatch of upscaler cs as MetalFX's spatial scaler from its texture slot's rectangle to its image slot's (see above): 1 when drawn, 0 to run the shader
 static int up_mfx_encode(NvShader *cs) {
     int ti = -1, oi = -1;
@@ -43345,7 +43355,8 @@ static int up_mfx_encode(NvShader *cs) {
     for (int t = 0; t < 2 && !e; t++) {   // the game's format first; one MetalFX refuses (no scaler made, or a usage the game's texture lacks) falls back to the scaler's own
         if (t && cf == c16) break;
         MTLPixelFormat c = t ? c16 : cf;
-        if (!(e = up_mfx_scaler_for(bw, bh, (NSUInteger)orr.width, (NSUInteger)orr.height, mode, c, of))) continue;
+        NSUInteger kw = bw, kh = bh; if (!whole_in) up_mfx_roomy(&kw, &kh, (NSUInteger)orr.width, (NSUInteger)orr.height, mode, c, of);
+        if (!(e = up_mfx_scaler_for(kw, kh, (NSUInteger)orr.width, (NSUInteger)orr.height, mode, c, of))) continue;
         sin = whole_in && c == in.pixelFormat && (in.usage & e->sc.colorTextureUsage) == e->sc.colorTextureUsage;
         sout = whole_out && (out.usage & e->sc.outputTextureUsage) == e->sc.outputTextureUsage;
         if (c != c16 && !sin) {
@@ -43967,12 +43978,13 @@ static _Atomic int g_covered;   // link_sync's sample of front_window_covered; a
 // +4.17 ms offset), even at 2 ms GPU, SDR, no HUD, and classic Metal 3. Set by link_sync; also read by link_on, NvMetalDisplayLinkDelegate and link_watchdog_active without g_pq_mu
 static _Atomic int g_vrr_no_link;
 static int link_watchdog_active(void) { return dm_focus_now() == 1 && !atomic_load(&g_covered) && !front_window_covered() && !atomic_load(&g_vrr_no_link); }
-// DM_PRESENT_DRAIN=1 / 0: whether frames standing in the present queue are drained (nvn_link_drain.h). On by default on the Mac; off on iOS, where it has not been measured
+// DM_PRESENT_DRAIN=1 / 0: whether frames standing in the present queue are drained (nvn_link_drain.h). On by default on the Mac; off on iOS, where it has not been measured.
+// 2: down to one 60 Hz tick, with the link's rate chosen as without the drain (link_30hz)
 static int g_link_drain_on = -1;   // -1 = not read yet (file-level so that t_present_rescue can set it)
 static int link_drain_on(void) {
     if (g_link_drain_on < 0) {
-        const char *e = getenv("DM_PRESENT_DRAIN"); g_link_drain_on = e ? atoi(e) != 0 : TARGET_OS_OSX;
-        MLOG("display link: frames standing in the present queue are %s (DM_PRESENT_DRAIN)", g_link_drain_on ? "drained: the acquire waits them out once the game has kept up for 2 s" : "left standing");
+        const char *e = getenv("DM_PRESENT_DRAIN"); g_link_drain_on = e ? (atoi(e) == 2 ? 2 : atoi(e) != 0) : TARGET_OS_OSX; g_link_drain.keep = g_link_drain_on == 2 ? LINK_DRAIN_KEEP : 0;
+        MLOG("display link: frames standing in the present queue are %s (DM_PRESENT_DRAIN)", g_link_drain_on == 2 ? "drained down to one 60 Hz tick: the acquire waits out the rest once the game has kept up for 2 s" : g_link_drain_on ? "drained: the acquire waits them out once the game has kept up for 2 s" : "left standing");
     }
     return g_link_drain_on;
 }
@@ -44303,7 +44315,7 @@ static const char *link_latency_why(void) { return g_present_latency > 0 ? "DM_P
 // frame presented right after a tick waits one tick of the link whatever the frame rate, and the drain moves the game onto the 60 Hz ticks between the callback's takes:
 // 15.5 ms in the queue at 30 fps on the 60 Hz link against 32.2 ms on the 30 Hz one (Ocarina of Time in a window: 65 against 82 ms from the game's present to the screen),
 // for 60 callbacks a second instead of 30. Without the drain the 60 Hz link gains nothing reliably: the takes stay on the acquire's ticks or not as the last late frame left them
-static int link_30hz(void) { return front_fullscreen() ? front_screen_variable_refresh() : !link_drain_on() || mtl_snap_on(); }
+static int link_30hz(void) { return front_fullscreen() ? front_screen_variable_refresh() : link_drain_on() != 1 || mtl_snap_on(); }
 // Fullscreen on a variable-refresh screen whose rate is a multiple of 120 Hz (a ProMotion screen), unless DM_PRESENT_LINK chose the mode:
 // - The 60 Hz display link misses targets there (every present +8.33 ms late and every other tick skipped -> 40 fps on M5 Pro at latency 2; 1 -> 2 -> 3 vsync steps at latency 1, #347).
 // - The 120 Hz display link (mode 2) avoids the 40 fps miss initially, but on macOS 27.2.1 (M2 Max and M4 Pro, #3816) presenting every 2nd tick shifts CAMetalDisplayLink's own

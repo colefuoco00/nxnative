@@ -470,6 +470,23 @@ int main(void) { @autoreleasepool {
                 made += fresh; boxed += fresh && g_up_mfx[i].key[0] == 1600 && g_up_mfx[i].key[1] == 900 && g_up_mfx[i].key[2] == 1920 && g_up_mfx[i].key[3] == 1080;
             }
             CHECK(made == 1 && boxed == 1, "whole-texture and subrectangle RGBA16F frames share one 1600x900 scaler");
+            // With DM_RENDER_RELIEF at work a smaller picture that is copied anyway makes no scaler of its own: it goes through the 1920x1080 one, and looks the same
+            tex_t t1344 = texture(92, 1344, 756, NVN_FORMAT_RGBA16F); mtl_tex_init(&t1344); mtl_reg_tex(715, &t1344, NULL);
+            { id<MTLTexture> dt = tex_mtl(&t1344); id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+              [b copyFromBuffer:pat sourceOffset:0 sourceBytesPerRow:TW * 8 sourceBytesPerImage:0 sourceSize:MTLSizeMake(1344, 756, 1) toTexture:dt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+              [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+            for (int i = 0; i < UP_MFX_SCALERS; i++) before[i] = g_up_mfx[i].sc;
+            atomic_store(&g_relief_can, 1);
+            { const uint32_t r[4] = {0, 0, 1280, 720};
+              fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 715; S.img[5][1] = 702;
+              { const uint32_t pr[8] = {r[0], r[1], r[2] - 1, r[3] - 1, 0, 0, 1919, 1079}; memcpy(S.push[1], pr, sizeof pr); }
+              mtl_sub_begin();
+              CHECK(up_mfx_encode(named), "MetalFX takes a smaller picture through a larger scaler");
+              CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "its submission completes");
+              CHECK(matches_mfx_ref(written, px, TW, r, 1920, 1080), "a smaller picture through a larger scaler matches an exact-size one"); }
+            atomic_store(&g_relief_can, 0);
+            made = 0; for (int i = 0; i < UP_MFX_SCALERS; i++) made += (id)before[i] != (id)g_up_mfx[i].sc;
+            CHECK(!made, "no scaler is made for it");
             S.tex[5][0] = 701; S.img[5][1] = 702; { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }
         }
         NvShader *encoded_out = upscaler(key); encoded_out->up_color = UP_COLOR_KEEP;

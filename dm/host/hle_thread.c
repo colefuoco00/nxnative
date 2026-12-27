@@ -658,10 +658,10 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
     }
 }
 
-// DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every non-idle host thread (state and frame-pointer
+// DM_HITCH_DUMP=<ms>[:<s>[:<n>]] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every non-idle host thread (state and frame-pointer
 // chain, symbolized by dladdr) and every guest thread once per stall: priority, core and mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the
-// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25 when it runs guest code), read with each thread suspended for a moment. At most 24
-// stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
+// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25 when it runs guest code), read with each thread suspended for a moment. At most <n>
+// stalls per run (24). It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
 _Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
     uint32_t handle, svc; int prio, core, rs, sleeping, host_work, wkind;
@@ -783,21 +783,22 @@ static void hitch_host_log(const hitch_host_t *h) {
     char line[4096];
     if (hitch_host_format(h, line, sizeof line)) LOG("%s", line);
 }
+__attribute__((weak)) uint64_t dm_nvn_frame_count(void) { return UINT64_MAX; }   // hle_nvn.c's; this one for the unit tests
 static void *hitch_main(void *arg) {
     pthread_setname_np("dm hitch dump");
-    const char *e = arg; uint64_t lim = (uint64_t)atoi(e) * 1000000ull, seen = 0, skip = 0; int n = 0;
-    if (strchr(e, ':')) skip = (uint64_t)atoi(strchr(e, ':') + 1) * 1000000000ull;
+    const char *e = arg; uint64_t lim = (uint64_t)atoi(e) * 1000000ull, seen = 0, skip = 0; int n = 0, most = 24;
+    { const char *c = strchr(e, ':'); if (c) { skip = (uint64_t)atoi(c + 1) * 1000000000ull; c = strchr(c + 1, ':'); if (c && atoi(c + 1) > 0) most = atoi(c + 1); } }
     extern uint64_t g_t0_ns;
     static hitch_t hs[256];
     static hitch_host_t hh[64];
-    while (n < 24) {
+    while (n < most) {
         { struct timespec ts = {0, 2000000}; nanosleep(&ts, 0); }
         uint64_t p = atomic_load(&dm_present_ns), now = now_ns();
         if (!p || p == seen || now - p < lim || now - g_t0_ns < skip) continue;
         seen = p; n++;
         int nh = hitch_host_grab(hh, 64), nt = 0;
         g_lock(); for (thr_t *t = g_all; t && nt < 256; t = t->all) if (t->started && !t->exited) hitch_grab(t, &hs[nt++]); g_unlock();
-        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
+        LOG("hitch dump %d: no present for %.1f ms, after frame %llu", n, (now - p) / 1e6, (unsigned long long)dm_nvn_frame_count());
         for (int k = 0; k < nh; k++) hitch_host_log(&hh[k]);
         for (int k = 0; k < nt; k++) hitch_log(&hs[k]);
     }

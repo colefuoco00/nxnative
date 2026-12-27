@@ -197,6 +197,20 @@ int main(void) {
     k = feed(&d, &now, 300, T4795, 2 * T4795 - W, T48, T4795 - 0.004, 1, &at);
     CHECK(k == 1 && at >= 95 && at <= 97, "47.95 Hz with a real standing frame: drains one tick after 2 s");
 
+    // Down to one 60 Hz tick (keep, DM_PRESENT_DRAIN=2): the queue times an iPhone 17 Pro had at a 30 fps cap with frame generation, on the 60 Hz link
+    d = (nvn_link_drain){.keep = LINK_DRAIN_KEEP};
+    CHECK(feed(&d, &now, 600, T30, 0.0110, T60, 0.012, 1, NULL) == 0, "44 ms to the screen: left alone");
+    CHECK(feed(&d, &now, 600, T30, 0.0270, T60, 0.012, 1, NULL) == 0 && !d.drains, "60 ms to the screen, one tick standing: left as slack");
+    k = feed(&d, &now, 600, T30, 0.0456, T60, 0.012, 1, &at);
+    CHECK(k == 1 && at >= 59 && at <= 61, "79 ms to the screen, two ticks standing: one goes after 2 s");
+    CHECK(feed(&d, &now, 600, T30, 0.0456 - T60, T60, 0.012, 1, NULL) == 0 && d.drains == 1, "and the other stays");
+    CHECK(feed(&d, &now, 600, T30, 0.0456 + T60, T60, 0.012, 1, NULL) == 2, "three ticks standing: two go");
+    d = (nvn_link_drain){.keep = LINK_DRAIN_KEEP};
+    CHECK(feed(&d, &now, 600, T30, 0.0456, T60, 0.001, 1, NULL) == 0, "a game with no time to spare keeps its slack");
+    CHECK(feed(&d, &now, 600, T30, 2 * T30 - W, T30, T30 - 0.005, 1, NULL) == 1, "a whole frame standing on the 30 Hz link goes");
+    CHECK(feed(&d, &now, 600, T30, T30 - W, T30, T30 - 0.005, 1, NULL) == 0, "the tick a frame needs on the 30 Hz link stays");
+    CHECK(feedl(&d, &now, 1200, T60, T60 - W, T60, T60 - 0.004, 1, W, T60, NULL) == 0 && !d.entries, "no drain ends in the late latch with it");
+
     printf("t_link_drain: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

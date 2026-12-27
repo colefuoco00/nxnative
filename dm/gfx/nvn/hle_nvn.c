@@ -3579,6 +3579,7 @@ typedef struct {
 static rt_thr g_rtt[RT_THREADS]; static _Atomic int g_rtt_n;
 static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declares; the frame threads follow it
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
+static struct { _Atomic uint64_t f, cpu, cyc; } g_rt_main[LFN];   // the acquire thread's CPU time and cycles between two acquires, by the frame count at the second: for the long-frame log
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
     t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
     memset(&t->r, 0, sizeof t->r); memset(&t->rec, 0, sizeof t->rec); t->tight = t->kind = 0; t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
@@ -3656,6 +3657,7 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) {
     if (f != t->r.frame) {
         uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc; thr_counts(&ins, &cyc);
         if (t->r.frame && f > t->r.frame) {
+            if (t->acq) { atomic_store(&g_rt_main[f % LFN].f, 0); atomic_store(&g_rt_main[f % LFN].cpu, cpu - t->r.cpu); atomic_store(&g_rt_main[f % LFN].cyc, cyc - t->cyc); atomic_store(&g_rt_main[f % LFN].f, f); }
             thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
             if (thread_info(t->port, THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS) {
                 atomic_store(&t->pri, xi.pth_curpri); atomic_store(&t->base, xi.pth_priority); atomic_store(&t->pol, xi.pth_policy);
@@ -4500,10 +4502,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count
           static double ef = 16.7, eg = 8; int lf = r->fr > 20.0 && r->fr > 1.4 * ef, lg = g > 16.7 && g > 1.3 * eg;
           if (r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
-          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[800]; double fgg = 0, prg = 0;
+          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[960]; double fgg = 0, prg = 0;
               for (uint64_t k = r->f; k <= r->f + 4; k++) { const lf_rec *q = &g_lf[k % LFN]; if (q->f != k) continue; if (q->fg_gpu > fgg) fgg = q->fg_gpu; if (q->pr_gpu > prg) prg = q->pr_gpu; }   // work beside this frame ends a few presents later
-              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; draws with a hybrid pipeline %u; storage read %.1f MB, page-ins %u; the game waited %.1f ms for the GPU, %.1f ms for the screen; longest interpolation %.1f ms and present %.1f ms on the GPU around it; storage written %.1f MB, room in memory %u MB",
-                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->hy, r->rd_mb, r->pgin, r->sync, r->acq, fgg, prg, r->wr_mb, r->room);
+              uint64_t mc = 0, my = 0; for (uint64_t k = r->f; k <= r->f + 2; k++) { uint64_t c = atomic_load(&g_rt_main[k % LFN].cpu); if (atomic_load(&g_rt_main[k % LFN].f) == k && c > mc) { mc = c; my = atomic_load(&g_rt_main[k % LFN].cyc); } }   // its work of this frame is sampled at the next acquire
+              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; draws with a hybrid pipeline %u; storage read %.1f MB, page-ins %u; the game waited %.1f ms for the GPU, %.1f ms for the screen; longest interpolation %.1f ms and present %.1f ms on the GPU around it; storage written %.1f MB, room in memory %u MB; the game's main thread worked %.1f ms of it at %.2f GHz",
+                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->hy, r->rd_mb, r->pgin, r->sync, r->acq, fgg, prg, r->wr_mb, r->room, mc / 1e6, mc ? (double)my / (double)mc : 0);
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
         uint64_t g0, g1; if (frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); }
