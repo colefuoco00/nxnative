@@ -12,31 +12,35 @@ This is [nxnative](https://github.com/seedds/nxnative) by way of the [HookLink b
 
 ### How it runs
 
-Four play sessions on an iPhone 17 Pro on 2026-12-26, handheld, 3D views at half size, counted by the app's own log:
+Play sessions on an iPhone 17 Pro, handheld, counted by the app's own log. Those of 2026-12-26 drew the 3D views at half size, those of 2026-12-27 at 0.75:
 
 | Session | Frames drawn | Dropped |
 |---|---|---|
 | 30 fps, most graphics pipelines still built while playing | 41,281 | 1,072 (2.6 %) |
 | 30 fps, pipelines prepared before the first frame | 31,787 | 13 (0.04 %) |
 | 30 fps drawn, 60 shown with frame generation (two sessions) | 20,100 | 26 (0.13 %) |
+| The same on 2026-12-27: the castle, Hyrule Field, a first arrival in Kakariko | 65,100 | 370 (0.57 %) |
+| The same with the current version (tag `ocarina-smooth-3`): Kakariko, Death Mountain Trail, Goron City, its first 21,000 frames | 21,000 | 22 (0.10 %) |
 
-- With frame generation a drawn picture typically reached the screen 78 ms after the game made it, against 100 ms at 30 fps without it.
-- iOS reported a thermal state of 1 at most (fair, on a scale of 0 to 3) in the frame generation sessions. The other two, which also built pipelines, reached 2.
+- With frame generation a drawn picture typically reached the screen 78 ms after the game made it, against 100 ms at 30 fps without it. On 2026-12-27 it was 61 ms.
+- iOS reported a thermal state of 1 at most (fair, on a scale of 0 to 3) in the first two frame generation sessions. The others reached 2.
 - The frame generation row counts only the stretches where it was on throughout. It also pauses in the game's menus, and until the fix below it paused in simple rooms too.
-- What is left: when the phone lowers its processor's clock, or data comes from storage, a frame now and then comes late, and the counter dips from 60 to about 53 for a moment.
+- What is left: arriving in a crowded place is the weak spot. In Kakariko 14 frames in a row took 50 to 70 ms while the village loaded, and the counter fell to 23 for a moment. In the longer session of 2026-12-27 iOS also moved the game to the efficiency cores once the phone was hot, and Kakariko dropped the most frames then. Elsewhere a frame now and then comes late.
 - All rows are this fork: they show what preparing the pipelines does. Plain nxnative and HookLink were not measured on this phone.
-- The sessions took their own routes through the early game (Kokiri Forest, the Great Deku Tree and its boss) and include time standing still. Later areas and other iPhones are not tested yet.
+- The sessions took their own routes through the first part of the game, up to Goron City, and include time standing still. Later areas and other iPhones are not tested yet.
 - They ran a [test build](dm/ios/tools/stream_server.py) that reads the game's files from a computer over USB. A complete app from this branch has not been played on a phone yet.
 
 ### What it adds over nxnative and HookLink
 
 - **Far fewer stutters in new places.** The first 22,857 rows of the game's pipeline list are built before the first frame and stay in memory (about 1.4 GB on that phone). They include 4,008 that enemies, foliage, shadows and the first area still built while playing, and 5,694 from the parts of the list recorded on iPhones, after a first visit to Castle Town still built 101. Castle Town is still the slowest place measured: a later visit built none, but 54 of 3,300 frames were dropped, 21 of them in its first 300 frames and 24 while iOS ran the game mostly on the efficiency cores. A pipeline that is still missing holds a frame for 12 ms at most; the object then appears a moment later.
-- **No freeze for a shader's first use.** A shader that was not loaded yet stopped the whole game, up to 0.96 s at a time on a first visit to Castle Town. It now loads in the background and its object appears a moment later. Not confirmed on a phone yet.
+- **No freeze for a shader's first use.** A shader that was not loaded yet stopped the whole game, up to 0.96 s at a time on a first visit to Castle Town. It now loads in the background and its object appears a moment later. In 65,100 frames of play on 2026-12-27 one frame waited 152 ms for new graphics.
 - **No long freeze when pipelines are saved.** Writing 2,000 new pipelines to storage stopped the game for 22 s at a lake. The write now waits for a pause in the game. Not confirmed on a phone yet.
 - **Full game speed through a slow stretch.** The game's step follows the measured frame time down to 10 fps, and short stalls are made up, where it used to turn into slow motion. Not confirmed on a phone yet.
-- **Steadier frames after a stutter.** After a load or a freeze the app switched the screen timing to a mode that left each frame 25 ms instead of 33, and could stay there for minutes: 14-24 % of the frames in Castle Town came one screen refresh late. It now keeps the 33 ms. Not confirmed on a phone yet.
-- **A picture that gives way in crowded places.** Where frames keep dropping, as in Castle Town, the 3D picture gets smaller in two steps, 0.75 to 0.5 of full size, and larger again after 20 s in time. The HUD stays sharp. Not confirmed on a phone yet.
+- **Steadier frames after a stutter.** After a load or a freeze the app switched the screen timing to a mode that left each frame 25 ms instead of 33, and could stay there for minutes: 14-24 % of the frames in Castle Town came one screen refresh late. It now keeps the 33 ms: no stretch of the sessions of 2026-12-27 fell back to 25, and 1.8 % and 0.5 % of the pictures came late.
+- **A picture that gives way in crowded places.** Where frames keep dropping, as in Castle Town, the 3D picture gets smaller in two steps, 0.75 to 0.5 of full size, and larger again after 20 s in time. The HUD stays sharp. It keeps the graphics chip in time; it does not bring back a processor clock that iOS lowered.
 - **Frame generation that gives way.** While frames keep dropping its pictures get smaller before it stops, and a few late frames during a load no longer count. It also no longer mistakes a simple room for a menu, where it paused and the game showed 30. Not confirmed on a phone yet.
+- **Generated pictures without broken railings and text boxes.** Railings, stairs and other repeated patterns flickered in the generated pictures while the camera turned, and text boxes fell apart as they faded: the motion search took one bar for the next, moving bars were taken for a still HUD, and a fade for movement. All three are fixed; in a simulation of a fast turn along a railing the share of wrong motion fell from 24 to 7 %. It runs on the phone; whether every case is gone there is not confirmed yet.
+- **New textures load beside the game.** A texture that iOS had moved to storage was read back while the picture waited for it. It is now read in the background, and a rough version is shown for up to 8 frames (`DM_NVN_TEX_LATE`; the last row above ran with `2`, which also covers the textures each draw asks for).
 - **Lighter area loads.** Texture levels that are never drawn are no longer read from storage, and a frame's stand-in textures stop after 4 ms.
 - **Handheld on a TV.** Showing the game on a TV no longer switches it to the heavier docked mode (Docked on a TV, in the launcher).
 - **iPhone defaults for this game.** 30 fps with frame generation, half-size 3D views, half-size shadow maps, 4x texture filtering and one Metal queue. All but the last two are launcher settings.
