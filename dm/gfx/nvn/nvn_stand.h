@@ -28,3 +28,13 @@ static inline int nvn_warm_add(nvn_warm *w, uintptr_t a, uint64_t len, uintptr_t
     if (w->n < NVN_WARM_N) w->r[w->n++] = (nvn_warm_range){lo, hi};
     return w->n == NVN_WARM_N;
 }
+
+// A texture whose storage is being read back from the guest's files, while draws sample its stand-in (nvn_mtl.m tex_late). first: the frame it began to wait in (0: it does not yet);
+// cold: its pages are not in RAM; made: the bytes of new textures frame f has taken so far (0 where they do not count). 1: it waits (on)
+enum { NVN_LATE_FRAMES = 8 };   // a quarter of a second at 30 fps, then it is made whatever that takes: a page the system will not bring in ahead must not leave it coarse for good
+static const uint64_t NVN_LATE_ROOM = 12u << 20;   // about 12 ms of uploads on an iPhone 17 Pro
+static const uint64_t NVN_LATE_EACH = 128u << 10;   // counted for a texture beside its bytes: 334 small ones of 12.9 MB took 41 ms in one frame there
+static inline int nvn_late_wait(uint64_t first, uint64_t f, int cold, uint64_t made, uint64_t size) {
+    if (first && f - first >= NVN_LATE_FRAMES) return 0;
+    return cold || (made && made + size > NVN_LATE_ROOM);
+}

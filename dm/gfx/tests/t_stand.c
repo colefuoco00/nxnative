@@ -50,6 +50,15 @@ int main(void) {
     play(5197, 178000, 20000, 0, 3, &before, &fb); play(5197, 178000, 20000, 4000000, 3, &after, &fa);
     printf("5,197 stand-ins at 0.178 ms cold, 0.020 ms warm (assumed): longest frame's share %.1f ms over %u frames without the limit, %.1f ms over %u with 4 ms\n", before / 1e6, fb, after / 1e6, fa);
     CHECK(before > 90000000 && after < 4200000, "the limit bounds a frame's share");
+    // a texture whose storage is not in RAM (nvn_late_wait)
+    CHECK(nvn_late_wait(0, 100, 1, 0, 1 << 20) && nvn_late_wait(100, 107, 1, 0, 1 << 20), "it waits while its pages are read");
+    CHECK(!nvn_late_wait(100, 104, 0, 0, 1 << 20) && !nvn_late_wait(0, 100, 0, 0, 1ull << 30), "and no longer once they are there");
+    CHECK(!nvn_late_wait(100, 100 + NVN_LATE_FRAMES, 1, 0, 1 << 20) && !nvn_late_wait(100, 5000, 1, NVN_LATE_ROOM, 1 << 20), "nor past its frames, whatever the pages do");
+    CHECK(nvn_late_wait(0, 100, 0, NVN_LATE_ROOM, 1) && !nvn_late_wait(0, 100, 0, NVN_LATE_ROOM - 1, 1), "a frame that took its share leaves the rest for later");
+    CHECK(!nvn_late_wait(0, 100, 0, 0, 1ull << 30), "but always takes one, however large");
+    { int left = 189, frames = 0; uint64_t first = 100, most = 0;   // 189 textures of 31.4 MB first bound in one frame of the Kakariko arrival
+      for (uint64_t f = 100; left > 0 && frames < 100; f++, frames++) { uint64_t made = 0; for (int i = left; i > 0; i--) { uint64_t z = 166000 + NVN_LATE_EACH; if (nvn_late_wait(f == 100 ? 0 : first, f, 0, made, z)) continue; made += z; left--; } if (made > most) most = made; }
+      CHECK(frames <= 6 && most <= NVN_LATE_ROOM, "189 new textures of 31 MB in one frame go into six of at most 12 MB, the textures counted in"); }
     printf("t_stand: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

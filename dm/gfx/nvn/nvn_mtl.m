@@ -571,12 +571,27 @@ static int range_file_backed(const void *p, size_t n) {
     }
     return 0;
 }
+// Asks for [a, b) to be read ahead, in pieces of 1 MB, the most XNU's pager takes in one request (MAX_UPL_TRANSFER_BYTES): a larger one may come in for its first megabyte only (not
+// measured; the pieces cost nothing). 0: every piece was taken
+static int will_need(uintptr_t a, uintptr_t b) {
+    int bad = 0;
+    for (; a < b; a += MIN(b - a, (uintptr_t)1 << 20)) bad |= madvise((void *)a, MIN(b - a, (uintptr_t)1 << 20), MADV_WILLNEED) != 0;
+    return bad;
+}
+// Whether [p, p + n) is in RAM, by up to 32 of its pages spread over it (mincore takes about 1 us a page): 0 when one of them would have to be read from storage first
+static int pages_in_ram(const void *p, uint64_t n) {
+    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)p & ~(pg - 1), b = ((uintptr_t)p + (uintptr_t)n + pg - 1) & ~(pg - 1);
+    uint64_t np = (b - a) / pg, step = np > 32 ? np / 32 : 1;
+    for (uint64_t k = 0; k < np; k += step) { char v = 0; if (mincore((void *)(a + k * pg), pg, &v)) return 1; if (!(v & MINCORE_INCORE)) return 0; }   // (a range mincore refuses is not waited for)
+    return 1;
+}
 static fwire_t file_wire_prep(id<MTLAllocation> r, uint64_t *ns_out) {
     id<MTLBuffer> b = (id<MTLBuffer>)r;
     if (!b.contents) return (fwire_t){NULL, 0};
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)b.contents & ~(pg - 1), hi = ((uintptr_t)b.contents + b.length + pg - 1) & ~(pg - 1);
     if (!range_file_backed((void *)lo, hi - lo)) return (fwire_t){NULL, 0};
     uint64_t t0 = commit_now();
+    if (hi - lo > pg && !pages_in_ram((void *)lo, hi - lo)) (void)will_need(lo, hi);   // mlock faults its pages in one after the other; asked for first, they come in together
     if (mlock((void *)lo, hi - lo)) {   // the commit pages them in itself, as before
         if (!atomic_fetch_add(&g_fwire_fail, 1)) MLOG("[RED] residency: file pages under a buffer of %.1f MB could not be wired before the commit (mlock errno %d); the commit pages them in itself", (hi - lo) / 1048576.0, errno);
         return (fwire_t){NULL, 0};
@@ -3885,7 +3900,7 @@ static void pm_probe_sync(void);
 static void pm_probe_commit(uint64_t fence);
 static void tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
-static void treg_sparse_notes(void);
+static void treg_sparse_notes(void); static void tex_late_notes(void);
 static void treg_sampled_pkg_notes(int force_full);
 static void pass_split_try(void);
 static uint64_t g_setrt_n;   // render target changes so far (pass_split_try: splits per NVN pass)
@@ -3976,6 +3991,7 @@ void mtl_sub_begin(void) {
       if ((g_sub_serial & 63) == 0) (void)nvn_shadow_trim(g_done, g_sub_serial, 256);   // reclaim idle completed shadow page snapshots
       nvn_shadow_sub_begin(g_fence + 1, g_sub_serial); }
     treg_sparse_notes();   // sparse mappings, run replacements, shadow syncs, and physical writes made before this submission
+    tex_late_notes();
     int pkg_kept_full = 0;
     if (g_pkg_kept) {
         g_pkg_kept = 0;
@@ -13041,7 +13057,7 @@ static int preread_on(void) { if (g_preread < 0) { const char *e = getenv("DM_NV
 void mtl_preread(const void *mem, uint64_t size) {
     if (!mem || !size || size > PREREAD_MAX || !preread_on()) return;
     static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.preread", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.preread", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });   // not utility: iOS holds that class's reads back while others read, and a page the submit thread needs waits with them (a Kakariko arrival: 4.5 s in the calls for 2,889 ranges, against 0.05 ms each elsewhere)
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)mem & ~(pg - 1), b = ((uintptr_t)mem + size + pg - 1) & ~(pg - 1);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); unsigned k = (unsigned)((a >> 12) * 0x9E3779B1u) % PREREAD_SLOTS;
     if (atomic_load_explicit(&g_preread_seen[k].a, memory_order_relaxed) == a && atomic_load_explicit(&g_preread_seen[k].b, memory_order_relaxed) >= b &&
@@ -13050,7 +13066,7 @@ void mtl_preread(const void *mem, uint64_t size) {
     atomic_fetch_add(&g_preread_n, 1); atomic_fetch_add(&g_preread_bytes, b - a);
     dispatch_async(q, ^{
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (madvise((void *)a, b - a, MADV_WILLNEED)) atomic_fetch_add(&g_preread_fail, 1);
+        if (will_need(a, b)) atomic_fetch_add(&g_preread_fail, 1);
         atomic_fetch_add(&g_preread_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
     });
 }
@@ -16101,7 +16117,7 @@ typedef struct { int ok, view_pkg; void *view, *view_fam; const void *view_span;
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
                  void *rows, *rows_of; uint64_t rows_rid, rows_gen; uint32_t rows_lead, rows_w, rows_pf; uint8_t rows_dpf, rows_biased, rows_tt;   // rows: unretained cache of tbuf_as_2d's persistent 2D-row view (owned by g_vc/g_tb2_gone; valid only while rows_gen == g_tb2_retire_gen and rows_of == tv)
                  int prev, next, pool_prev, pool_next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient, in_pool;   // prev / next: descriptor index + 1, by texture serial; pool_prev / pool_next: descriptor index + 1, by memory pool (g_treg_pool); gone: its memory pool was finalized (treg_finalize_pool); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient; in_pool: linked in g_treg_pool
-                 void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
+                 void *stand; uint64_t stand_rid, stand_sum, reg_frame, late_ser, late_from, late_sub; uint8_t stand_tt1, stand_no, sampled_pkg, late;
                  uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi; uint64_t used_sub; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration; used_sub: g_sub_serial of last direct non-walk bind (for retired ghost LRU refresh)
 _Static_assert(offsetof(treg_t, view_nl) + sizeof(((treg_t *)0)->view_nl) <= 128, "treg_t hot lookup fields fit within one 128-byte cache line");
 enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
@@ -26945,7 +26961,7 @@ static void stand_warm_flush(void) {
     g_stand_warm_n += (unsigned)n;
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("dm.standwarm", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
-    dispatch_async(q, ^{ for (int i = 0; i < n; i++) (void)madvise((void *)r[i].a, r[i].b - r[i].a, MADV_WILLNEED); free(r); });
+    dispatch_async(q, ^{ for (int i = 0; i < n; i++) (void)will_need(r[i].a, r[i].b); free(r); });
 }
 static void stand_warm(const treg_t *r) {
     const tex_t *t = &r->t; unsigned s0, ns; MTLTextureType tt; stand_shape sh;
@@ -26955,6 +26971,23 @@ static void stand_warm(const treg_t *r) {
         uint64_t lo = (uint64_t)y * t->L.layer_size + l0, hi = MIN((uint64_t)(y + 1) * t->L.layer_size, t->L.size);
         if (hi > lo && nvn_warm_add(&g_stand_warm, (uintptr_t)t->mem + lo, hi - lo, (uintptr_t)getpagesize(), PREREAD_MAX)) stand_warm_flush();
     }
+}
+// Whether the bytes an ID's stand-in is read from are in RAM: read on the submit thread, a page that is not made the frame wait for storage (nvn_deswizzle_pick, 98 ms at Kakariko's gate).
+// Not there: they are asked for, and the ID waits its turn as when the frame's share is spent, at most NVN_LATE_FRAMES. Caller holds g_rmu
+static uint64_t g_stand_cold;
+static int stand_ready(treg_t *r) {
+    const tex_t *t = &r->t; unsigned s0, ns; MTLTextureType tt; stand_shape sh; uint64_t f = atomic_load(&g_cur_frame);
+    if (!stand_max_ns() || !dm_guest_file_active() || !preread_on() || !t->mem || (t->pool && nvn_sparse_pool(t->pool)) || !stand_layers(r, &s0, &ns, &tt) || !stand_shape_of(t, &sh)) return 1;
+    if (r->late_ser != t->serial) { r->late_ser = t->serial; r->late_from = 0; r->late_sub = 0; r->late = 0; }
+    if (r->late_from && f - r->late_from >= NVN_LATE_FRAMES) { r->late_from = 0; return 1; }
+    uint64_t l0 = nvn_tex_level_offset(&t->d, sh.l0), t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int in = 1;
+    for (unsigned y = s0; y < s0 + ns && in; y++) {
+        uint64_t lo = (uint64_t)y * t->L.layer_size + l0, hi = MIN((uint64_t)(y + 1) * t->L.layer_size, t->L.size);
+        if (hi > lo) in = pages_in_ram((const uint8_t *)t->mem + lo, hi - lo);
+    }
+    g_stand_share.ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;   // the frame's share holds for the look too
+    if (in) r->late_from = 0; else if (!r->late_from) { r->late_from = f; g_stand_cold++; }
+    return in;
 }
 static int stand_make_(int id_) {
     treg_t *r = &g_treg[id_]; const tex_t *t = &r->t;
@@ -26994,7 +27027,7 @@ static int stand_make_(int id_) {
 static uint64_t pool_stand(int id_, int dtt) {
     treg_t *r = &g_treg[id_];
     if (!r->stand && !r->stand_no && g_walk_over && stand_on()) {
-        if (stand_room(atomic_load(&g_cur_frame))) g_stand_share.n += (unsigned)stand_make(id_);
+        if (stand_room(atomic_load(&g_cur_frame)) && stand_ready(r)) g_stand_share.n += (unsigned)stand_make(id_);
         else if (id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) { g_stand_todo[id_ >> 5] |= 1u << (id_ & 31); g_stand_todo_n++; stand_warm(r); }
     }
     return r->stand && r->stand_tt1 - 1 == dtt ? r->stand_rid : 0;
@@ -27032,10 +27065,11 @@ static inline void pool_snap_set(pool_snap *q, uint32_t at, uint64_t val, uint32
 // The stand-ins that waited (pool_stand), into the tables via copy-on-write where the entry is still the dummy. Once a submission; caller holds g_rmu
 static void pool_stand_scan(uint32_t *forked) {
     uint64_t f = atomic_load(&g_cur_frame);
-    unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
-    for (unsigned i = 0; i < words && g_stand_todo_n && stand_room(f); i++)
-        for (uint32_t bits = g_stand_todo[i]; bits && stand_room(f); bits &= bits - 1) {
+    unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS), cold = 0;
+    for (unsigned i = 0; i < words && g_stand_todo_n && cold < 64 && stand_room(f); i++)
+        for (uint32_t bits = g_stand_todo[i]; bits && cold < 64 && stand_room(f); bits &= bits - 1) {
             int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
+            if (id_ >= 0 && id_ < g_ntreg && g_treg[id_].ok && !g_treg[id_].gone && !g_treg[id_].stand && !g_treg[id_].stand_no && tex_storage_live(&g_treg[id_].t) && !stand_ready(&g_treg[id_])) { cold++; continue; }   // its pages are on their way
             g_stand_todo[i] &= ~(1u << b); g_stand_todo_n--;   // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
             if (id_ < 0 || id_ >= g_ntreg) continue;
             treg_t *r = &g_treg[id_];
@@ -27063,6 +27097,54 @@ static void pool_first_read(int id_, uint64_t f) {
              (unsigned long long)f, id_, r->stand ? (stale ? "its stand-in, written since" : "its stand-in") : r->stand_no == STAND_WAIT ? "the dummy (its stand-in waits for a mapping)" : r->stand_no ? "the dummy (no stand-in for it)" : "the dummy", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, t->d.flags,
              (unsigned long long)(pool_tex_size(t) >> 10), (unsigned long long)(f - r->reg_frame), r->has_v, r->v.set_format, r->v.format, r->v.set_levels, r->v.base_level, r->v.nlevels, r->v.set_layers, r->v.min_layer, r->v.nlayers, r->v.set_target, r->v.target, r->v.set_swizzle);
 }
+// DM_NVN_TEX_LATE: a texture whose storage is not in RAM is not made at once while its ID has a stand-in: its pages are read ahead in the background, the draws sample the stand-in (its own
+// small levels) for those frames, and it is made when they are there, or after NVN_LATE_FRAMES as before. Made at once, the submit thread waited for storage in the wiring before the upload
+// (an iPhone 17 Pro's log of 22 minutes: most freezes of 55 ms and more were that, one of 1.3 s for 0.1 MB). 1 (default): the IDs shaders read through a pool's table, which sampled the
+// stand-in in that frame anyway. 2: also a texture a draw binds (tex_sampled_rid), and there also while a frame has already taken NVN_LATE_ROOM of new ones, so that an area's first frame
+// does not upload everything it shows. 0: as before
+static int g_tex_late = -1; static uint64_t g_late_n[2], g_late_done, g_late_max, g_late_bytes, g_late_frame;
+static int *g_late_ids; static int g_nlate, g_late_cap;   // IDs bound with their stand-in in this submission: noted at the next, so that nothing keeps it (tex_late_notes)
+static int tex_late_mode(void) {
+    if (g_tex_late < 0) { const char *e = getenv("DM_NVN_TEX_LATE"); g_tex_late = !dm_guest_file_active() || !preread_on() || !stand_max_ns() ? 0 : e && *e ? atoi(e) : 1;
+        MLOG("DM_NVN_TEX_LATE=%d: a texture whose storage is not in RAM is %s", g_tex_late, !g_tex_late ? "made at once, which waits for storage" : g_tex_late == 1 ? "made once it is, when a pool's table has its stand-in" : "made once it is, when it has a stand-in"); }
+    return g_tex_late;
+}
+// Whether ID r waits, asked once a submission (bound: by a draw's binding). Caller holds g_rmu
+static int tex_late(treg_t *r, int bound) {
+    const tex_t *t = &r->t; uint64_t f = atomic_load(&g_cur_frame), size = pool_tex_size(t) + NVN_LATE_EACH;
+    if (!r->stand || r->view || r->gone || r->retired || !t->mem || !t->serial || (t->pool && nvn_sparse_pool(t->pool)) || !tex_storage_live(t) || pool_unwritten_target(t) || tex_already_made(t)) return 0;
+    if (r->late_ser != t->serial) { r->late_ser = t->serial; r->late_from = 0; r->late_sub = 0; r->late = 0; }
+    if (r->late_sub == g_sub_serial) return r->late;
+    if (g_late_frame != f) { g_late_frame = f; g_late_bytes = 0; }
+    int cold = !pages_in_ram(t->mem, pool_tex_size(t)); uint64_t from = r->late_from;
+    r->late_sub = g_sub_serial; r->late = (uint8_t)nvn_late_wait(from, f, cold, bound ? g_late_bytes : 0, size);
+    if (!r->late) { g_late_bytes += size; if (from) { g_late_done++; if (f - from > g_late_max) g_late_max = f - from; } r->late_from = 0; return 0; }
+    if (!from) { r->late_from = f ? f : 1; g_late_n[bound]++; }
+    if (cold && !from) { if (nvn_warm_add(&g_stand_warm, (uintptr_t)t->mem, pool_tex_size(t), (uintptr_t)getpagesize(), PREREAD_MAX) || g_stand_warm.n >= 16) stand_warm_flush(); }
+    return 1;
+}
+// The resource a sampled slot of type dtt takes for a texture ID: tex_fast_rid_meta's, or the ID's stand-in while its texture waits (DM_NVN_TEX_LATE=2). Caller holds g_rmu
+static __attribute__((noinline)) uint64_t tex_late_rid(int tid, int dtt, void **out, uint8_t *tt, uint32_t *pf) {
+    treg_t *r = &g_treg[tid];
+    if (tex_late_mode() < 2 || r->stand_tt1 - 1 != dtt || !tex_late(r, 1)) return 0;
+    r->used = g_tu_now;
+    if (g_nlate == g_late_cap) { g_late_cap = g_late_cap ? 2 * g_late_cap : 64; g_late_ids = realloc_or_die(g_late_ids, (size_t)g_late_cap * sizeof *g_late_ids, "the textures that wait for their storage"); }
+    if (!g_nlate || g_late_ids[g_nlate - 1] != tid) g_late_ids[g_nlate++] = tid;
+    *out = r->stand; *tt = (uint8_t)(r->stand_tt1 - 1); if (pf) *pf = (uint32_t)((__bridge id<MTLTexture>)r->stand).pixelFormat;
+    return r->stand_rid;
+}
+static inline __attribute__((always_inline)) uint64_t tex_sampled_rid(int tid, int dtt, void **out, uint8_t *tt, uint32_t *pf) {
+    if (__builtin_expect(tid >= 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].view && g_treg[tid].stand, 0)) { uint64_t s = tex_late_rid(tid, dtt, out, tt, pf); if (s) return s; }
+    return tex_fast_rid_meta(tid, out, tt, pf);
+}
+// At the start of a submission: what the last one bound a stand-in for is looked up again, wherever its resource ID was kept (own_note), and the pages asked for go out
+static void tex_late_notes(void) {
+    if (!g_nlate && !g_stand_warm.n) return;
+    os_unfair_lock_lock(&g_rmu);
+    for (int i = 0; i < g_nlate; i++) { int id_ = g_late_ids[i]; if (id_ < g_ntreg && g_treg[id_].ok && g_treg[id_].t.serial) own_note(g_treg[id_].t.serial); }
+    g_nlate = 0; stand_warm_flush();
+    os_unfair_lock_unlock(&g_rmu);
+}
 static int g_seen_todo_any;
 static void pool_seen_scan(void) {
     if (!g_seen_buf || g_seen_sub == g_sub_serial) return;
@@ -27071,11 +27153,12 @@ static void pool_seen_scan(void) {
     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
     stand_warm_flush();
     if (g_stand_todo_n) pool_stand_scan(&forked);
-    { static uint64_t at, was; uint64_t now = g_stand_made + g_first_stand + g_first_dummy;   // the totals, every 300 frames in which they changed
+    { static uint64_t at, was; uint64_t now = g_stand_made + g_first_stand + g_first_dummy + g_late_n[0] + g_late_n[1];   // the totals, every 300 frames in which they changed
       if (f >= at + 300 && now != was) { at = f; was = now;
-          MLOG("pool stand-ins up to frame %llu: %llu made in %.1f ms (%llu of them a level cut down, %llu in a sparse pool; %llu of a sparse pool not made: a page unmapped), %llu gave way to their texture, %llu held now in %d heaps of %u MB (%llu not made: the heaps were full), %u waiting; first reads of a texture not made found a stand-in %llu times%s and the dummy %llu times (%llu of them textures of 256 KB or more); for those that waited %llu ranges, %.0f MB read ahead",
+          MLOG("pool stand-ins up to frame %llu: %llu made in %.1f ms (%llu of them a level cut down, %llu in a sparse pool; %llu of a sparse pool not made: a page unmapped), %llu gave way to their texture, %llu held now in %d heaps of %u MB (%llu not made: the heaps were full), %u waiting; first reads of a texture not made found a stand-in %llu times%s and the dummy %llu times (%llu of them textures of 256 KB or more); for those that waited %llu ranges, %.0f MB read ahead; %llu stand-ins waited for their storage, textures that did while their stand-in was drawn: %llu read through a pool, %llu bound (%llu made since, %llu frames at most)",
                (unsigned long long)f, (unsigned long long)g_stand_made, g_stand_ns / 1e6, (unsigned long long)g_stand_picked, (unsigned long long)g_stand_sparse, (unsigned long long)g_stand_sparse_unmapped, (unsigned long long)g_stand_done, (unsigned long long)g_stand_live, g_nstand_heap, (unsigned)(STAND_HEAP >> 20), (unsigned long long)g_stand_full, g_stand_todo_n, (unsigned long long)g_first_stand,
-               g_first_stale ? [NSString stringWithFormat:@" (%llu written since the stand-in was made)", (unsigned long long)g_first_stale].UTF8String : "", (unsigned long long)g_first_dummy, (unsigned long long)g_first_dummy_big, (unsigned long long)g_stand_warm_n, g_stand_warm_bytes / 1048576.0); } }
+               g_first_stale ? [NSString stringWithFormat:@" (%llu written since the stand-in was made)", (unsigned long long)g_first_stale].UTF8String : "", (unsigned long long)g_first_dummy, (unsigned long long)g_first_dummy_big, (unsigned long long)g_stand_warm_n, g_stand_warm_bytes / 1048576.0,
+               (unsigned long long)g_stand_cold, (unsigned long long)g_late_n[0], (unsigned long long)g_late_n[1], (unsigned long long)g_late_done, (unsigned long long)g_late_max); } }
     const uint32_t *w = (const uint32_t *)g_seen_buf.contents; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
     unsigned words64 = (words + 1u) >> 1;
     int touch_ghost = own_ghost_any();
@@ -27131,7 +27214,7 @@ static void pool_seen_scan(void) {
         }
     }
     if (g_seen_todo_any) {
-        int budget_hit = 0;
+        int budget_hit = 0, waits = 0;
         const uint64_t *t64 = (const uint64_t *)(const void *)g_seen_todo;
         for (unsigned j = 0; j < words64 && !budget_hit; j++) {
             if (!t64[j]) continue;
@@ -27145,6 +27228,7 @@ static void pool_seen_scan(void) {
                     if (id_ < 0 || id_ >= g_ntreg || !g_treg[id_].ok || g_treg[id_].gone || (!g_treg[id_].view && !tex_storage_live(&g_treg[id_].t))) { g_seen_todo[i] &= ~(1u << b); continue; } // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
                     int made = g_treg[id_].view != NULL || tex_already_made(&g_treg[id_].t);
                     if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial && !tex_from_storage(&g_treg[id_].t)) { g_seen_todo[i] &= ~(1u << b); continue; }
+                    if (!made && g_treg[id_].stand && tex_late_mode() && tex_late(&g_treg[id_], 0)) { waits = 1; continue; }   // its storage is being read: the tables hold its stand-in until then
                     if (!made) { if (word_fresh) pool_mark_warm(1); if (g_walk_req >= POOL_REQ_BYTES) { budget_hit = 1; break; } g_walk_req += pool_tex_size(&g_treg[id_].t); }
                     g_seen_todo[i] &= ~(1u << b);
                     void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
@@ -27174,7 +27258,8 @@ static void pool_seen_scan(void) {
                 }
             }
         }
-        if (!budget_hit) g_seen_todo_any = 0;
+        if (!budget_hit && !waits) g_seen_todo_any = 0;
+        if (waits) stand_warm_flush();
     }
     if (fresh_words != fresh_words_stack) free(fresh_words);
     if (ngtouch) own_ghost_touch_batch(gtouch, ngtouch);
@@ -30888,7 +30973,7 @@ static __attribute__((noinline)) int encode_args_patch_slots(__unsafe_unretained
             const nvn_rbind *b = &sh->rf.b[sh->ab_sp_tex_ix[j]];
             int tid = bound_tex_id(bound_tex(nvn_stage, b->reg));
             void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0;
-            uint64_t trid = tid >= 0 ? tex_fast_rid_meta(tid, &tv, &vtt, &vpf) : 0;
+            uint64_t trid = tid >= 0 ? tex_sampled_rid(tid, b->dtt, &tv, &vtt, &vpf) : 0;
             if (tv) {
                 __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
                 if (!treg_fam_valid(tid, t) || vtt != b->dtt || b->dtt == (uint8_t)MTLTextureTypeTextureBuffer ||
@@ -31387,7 +31472,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             if (__builtin_expect(g_ks_watch, 0) && nvn_stage == 1 && sid > 0 && sid < g_nsreg && g_sreg_ok[sid]) ks_record_samp(reg, sid, &g_sreg[sid]);
         } else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TEXU) {
             int tid = b->kind == NVN_RB_TEXU ? ubo_tex_id(ubo_local_bind_handle(&urc, nvn_stage, b)) : bound_tex_id(bound_tex(nvn_stage, reg));
-            void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; uint64_t trid = tid >= 0 ? tex_fast_rid_meta(tid, &tv, &vtt, &vpf) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+            void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; uint64_t trid = tid >= 0 ? tex_sampled_rid(tid, b->dtt, &tv, &vtt, &vpf) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
             int snap = fb_snapshot_slot(nvn_stage, t, b->dtt);
             if (snap >= 0) { t = g_fb_use[snap]; trid = g_fb_rid[snap]; vtt = (uint8_t)t.textureType; vpf = (uint32_t)t.pixelFormat; }
             else if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
@@ -44868,21 +44953,22 @@ static void snap_note_present(uint64_t snap_v, uint64_t ticket) {
 // HookLink's MetalFX engine (DM_FRAMEGEN_ENGINE=metalfx, the default where the GPU has MetalFX's frame interpolator; nvn_fg.inc fg_on, fg_snap_encode): MetalFX's frame
 // interpolator, given motion found from the presented pictures (fg_motion, dm/gfx/msl/fgmv.metal) and the still HUD kept from the present (fg_keep)
 // DM_FRAMEGEN_MV (default 1): frame generation's motion from the presented pictures (fg_motion) and the still HUD kept (fg_keep); 0: no motion, as X6-X9
-static id<MTLComputePipelineState> g_fgmv_ps[7]; static id<MTL4ArgumentTable> g_fgmv_args; static int g_fgmv_ok = -1;
-enum { FGMV_LUMA, FGMV_SEARCH, FGMV_PICK, FGMV_STILL, FGMV_HUD, FGMV_KEEP, FGMV_PSTILL };
+static id<MTLComputePipelineState> g_fgmv_ps[10]; static id<MTL4ArgumentTable> g_fgmv_args; static int g_fgmv_ok = -1;
+enum { FGMV_LUMA, FGMV_SEARCH, FGMV_PICK, FGMV_STILL, FGMV_HUD, FGMV_KEEP, FGMV_PSTILL, FGMV_SMOOTH, FGMV_FIX, FGMV_FINISH };
 static int fg_mv_on(void) {
     if (g_fgmv_ok >= 0) return g_fgmv_ok;
     const char *e = getenv("DM_FRAMEGEN_MV");
     if (e && atoi(e) <= 0) { MLOG("frame generation: no motion given to the interpolator (DM_FRAMEGEN_MV=0): its own flow finds it, up to about 64 px a frame"); return g_fgmv_ok = 0; }
     NSError *err = nil; id<MTLLibrary> lib = host_lib("fgmv", &err);
-    static const char *fn[7] = {"fgmv_luma", "fgmv_search", "fgmv_pick", "fgmv_still", "fgmv_hud", "fgmv_keep", "fgmv_pstill"};
-    for (int i = 0; i < 7; i++) {
+    static const char *fn[10] = {"fgmv_luma", "fgmv_search", "fgmv_pick", "fgmv_still", "fgmv_hud", "fgmv_keep", "fgmv_pstill", "fgmv_smooth", "fgmv_fix", "fgmv_finish"};
+    for (int i = 0; i < 10; i++) {
         id<MTLFunction> f = lib ? [lib newFunctionWithName:@(fn[i])] : nil;
         g_fgmv_ps[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (!g_fgmv_ps[i] && i == FGMV_FINISH) { MLOG("frame generation: no %s pipeline (%s): fades and streaks stay as the interpolator makes them", fn[i], err.description.UTF8String); continue; }
         if (!g_fgmv_ps[i]) { MLOG("[RED] frame generation: no %s pipeline (%s): the interpolator gets no motion, as X6-X9", fn[i], err.description.UTF8String); return g_fgmv_ok = 0; }
     }
     if (g_fgmv_ps[FGMV_SEARCH].maxTotalThreadsPerThreadgroup < 256) { MLOG("[RED] frame generation: the motion search needs 256 threads a group, this GPU gives %lu: no motion given", (unsigned long)g_fgmv_ps[FGMV_SEARCH].maxTotalThreadsPerThreadgroup); return g_fgmv_ok = 0; }
-    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 4;
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 7;
     g_fgmv_args = [g_dev newArgumentTableWithDescriptor:ad error:&err];
     if (!g_fgmv_args) { MLOG("[RED] frame generation: no argument table for the motion (%s): no motion given", err.description.UTF8String); return g_fgmv_ok = 0; }
     MLOG("frame generation: motion found from the presented pictures (DM_FRAMEGEN_MV=1: 64 px tiles searched within 192 px at 1/8 size), the still HUD kept from the present");
@@ -44895,6 +44981,13 @@ static int fg_keep_fmt(MTLPixelFormat f) {
 static void fgmv_bind(id<MTL4ComputeCommandEncoder> ce, int ps, id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, id<MTLTexture> t3) {
     [ce setComputePipelineState:g_fgmv_ps[ps]];
     id<MTLTexture> t[4] = {t0, t1, t2, t3}; for (int i = 0; i < 4; i++) if (t[i]) [g_fgmv_args setTexture:t[i].gpuResourceID atIndex:(NSUInteger)i];
+}
+static void fgmv_more(id<MTLTexture> t4, id<MTLTexture> t5, id<MTLTexture> t6) { id<MTLTexture> t[3] = {t4, t5, t6}; for (int i = 0; i < 3; i++) if (t[i]) [g_fgmv_args setTexture:t[i].gpuResourceID atIndex:(NSUInteger)i + 4]; }   // after fgmv_bind: its textures 4 to 6
+// DM_FRAMEGEN_FIX (default 1): the generated frame checked against the two presents (fgmv_fix, fgmv_finish), so a text box that fades does not fall apart; 0: only the still HUD kept.
+// The two formats a shader may both read and write on every GPU with read-write textures of tier 2 (Apple's from the A11 and the M1 on)
+static int fg_fix_on(MTLPixelFormat f) {
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_FIX"); v = !(e && !strcmp(e, "0")) && g_dev.readWriteTextureSupport == MTLReadWriteTextureTier2; MLOG("frame generation: DM_FRAMEGEN_FIX=%d: %s", v, v ? "fades and streaks in the generated frame are set right" : "the generated frame is not checked"); }
+    return v && g_fgmv_ps[FGMV_FINISH] && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA16Float);
 }
 static void fgmv_grid(id<MTL4ComputeCommandEncoder> ce, NSUInteger w, NSUInteger h) { [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; }
 static void fgmv_step(id<MTL4ComputeCommandEncoder> ce) { [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice]; }
@@ -44912,12 +45005,12 @@ static id<MTL4FXFrameInterpolator> g_fg_fi; static id<MTL4Compiler> g_fg_comp;
 static NSUInteger g_fg_key[3]; static int g_fg_bad;   // the interpolator's colour format, width and height; g_fg_bad: MetalFX made none for them
 static id<MTLTexture> g_fg_depth, g_fg_motion; static int g_fg_clear;   // the depth (constant: far) and motion inputs, cleared by the first command buffer after they are made;
 // the motion is fg_motion's from X10 on (at 1/8 size), else constant (none, at half size)
-static id<MTLTexture> g_fg_tiles, g_fg_still, g_fg_keep, g_fg_pmask;   // fg_motion's tile vectors; fg_keep's still blocks and the blocks kept (4x4 px each), and its still pixels (fgmv_pstill)
+static id<MTLTexture> g_fg_tiles, g_fg_still, g_fg_keep, g_fg_pmask, g_fg_tiles2, g_fg_left, g_fg_fix;   // tiles2: between fgmv_smooth's rounds; left: what fgmv_pick could not match; fix: fgmv_fix's; fg_motion's tile vectors; fg_keep's still blocks and the blocks kept (4x4 px each), and its still pixels (fgmv_pstill)
 // HookLink X6: the interpolators made so far with their inputs, most recently used first, by colour format, size and motion mode. A picture that goes back to a size it had
 // (handheld and docked, Wide view on and off) takes its interpolator again instead of a new one: each MTL4FXFrameInterpolator made kept about 44 MiB that releasing it
 // never gave back (nxnative #4127, an A20 Pro's long session). Past FG_SETS sizes the least recently used set is dropped, its textures resident as before X6
 #define FG_SETS 3
-static struct fg_set { NSUInteger key[4]; id<MTL4FXFrameInterpolator> fi; id<MTLTexture> dep, mot, tiles, still, keep, pmask; int clear; } g_fg_sets[FG_SETS];   // clear: g_fg_clear's while not current
+static struct fg_set { NSUInteger key[4]; id<MTL4FXFrameInterpolator> fi; id<MTLTexture> dep, mot, tiles, still, keep, pmask, tiles2, left, fix; int clear; } g_fg_sets[FG_SETS];   // clear: g_fg_clear's while not current
 static uint64_t g_fgi_made, g_fgi_reused;   // interpolators made and taken again (the log's frame generation lines)
 // Set i to the front of g_fg_sets (element by element: the struct holds ARC references)
 static void fg_set_front(int i) {
@@ -44936,7 +45029,7 @@ static id<MTL4FXFrameInterpolator> fg_for(id<MTLTexture> col) {
         struct fg_set *c = &g_fg_sets[i];
         if (!c->fi || memcmp(c->key, key, sizeof key) || c->key[3] != (NSUInteger)mv) continue;
         fg_set_front(i); c = &g_fg_sets[0];
-        g_fg_depth = c->dep; g_fg_motion = c->mot; g_fg_tiles = c->tiles; g_fg_still = c->still; g_fg_keep = c->keep; g_fg_pmask = c->pmask;
+        g_fg_depth = c->dep; g_fg_motion = c->mot; g_fg_tiles = c->tiles; g_fg_still = c->still; g_fg_keep = c->keep; g_fg_pmask = c->pmask; g_fg_tiles2 = c->tiles2; g_fg_left = c->left; g_fg_fix = c->fix;
         // Not cleared again: the depth stays far and the motion none (or fg_motion's, written every frame after a barrier), and an earlier frame's interpolation may still read them
         g_fg_clear = c->clear; g_fg_fi = c->fi; g_fg_bad = 0; g_fg_warm = 0; g_fgi_reused++;   // the history starts again, as with a new interpolator
         MLOG("frame generation: MetalFX frame interpolator %lux%lu format %lu taken again (%llu made, %llu taken again)", (unsigned long)col.width, (unsigned long)col.height,
@@ -44956,7 +45049,7 @@ static id<MTL4FXFrameInterpolator> fg_for(id<MTLTexture> col) {
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:iw height:ih mipmapped:NO];
     dd.storageMode = MTLStorageModePrivate; dd.usage = fi.depthTextureUsage | MTLTextureUsageRenderTarget;
     MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:iw height:ih mipmapped:NO];
-    md.storageMode = MTLStorageModePrivate; md.usage = fi.motionTextureUsage | MTLTextureUsageRenderTarget | (mv ? MTLTextureUsageShaderWrite : 0);
+    md.storageMode = MTLStorageModePrivate; md.usage = fi.motionTextureUsage | MTLTextureUsageRenderTarget | (mv ? MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead : 0);
     id<MTLTexture> dep = [g_dev newTextureWithDescriptor:dd], mot = [g_dev newTextureWithDescriptor:md];
     if (!dep || !mot) { RED_ONCE(155, "frame generation: no depth or motion texture"); return nil; }
     if (mv) {   // fg_motion's tiles (8x8 of the 1/8 pixels each) and fg_keep's 4x4 px blocks
@@ -44967,15 +45060,21 @@ static id<MTL4FXFrameInterpolator> fg_for(id<MTLTexture> col) {
         MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:col.width height:col.height mipmapped:NO];
         pd.storageMode = MTLStorageModePrivate; pd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         id<MTLTexture> tl = [g_dev newTextureWithDescriptor:td], sb = [g_dev newTextureWithDescriptor:bd], kb = [g_dev newTextureWithDescriptor:bd], pm = [g_dev newTextureWithDescriptor:pd];
-        if (!tl || !sb || !kb || !pm) { RED_ONCE(155, "frame generation: no textures for the motion"); return nil; }
+        MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:iw height:ih mipmapped:NO];
+        ld.storageMode = MTLStorageModePrivate; ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:iw height:ih mipmapped:NO];
+        fd.storageMode = MTLStorageModePrivate; fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> t2 = [g_dev newTextureWithDescriptor:td], lf = [g_dev newTextureWithDescriptor:ld], fx = [g_dev newTextureWithDescriptor:fd];
+        if (!tl || !sb || !kb || !pm || !t2 || !lf || !fx) { RED_ONCE(155, "frame generation: no textures for the motion"); return nil; }
         [g_snap_res addAllocation:tl]; [g_snap_res addAllocation:sb]; [g_snap_res addAllocation:kb]; [g_snap_res addAllocation:pm];
-        g_fg_tiles = tl; g_fg_still = sb; g_fg_keep = kb; g_fg_pmask = pm;
+        [g_snap_res addAllocation:t2]; [g_snap_res addAllocation:lf]; [g_snap_res addAllocation:fx];
+        g_fg_tiles = tl; g_fg_still = sb; g_fg_keep = kb; g_fg_pmask = pm; g_fg_tiles2 = t2; g_fg_left = lf; g_fg_fix = fx;
     }
     // The ones they replace stay resident: a generation committed before this one may still read them (they are tiny, and a size change is rare)
     [g_snap_res addAllocation:dep]; [g_snap_res addAllocation:mot]; [g_snap_res commit];
     g_fg_depth = dep; g_fg_motion = mot; g_fg_clear = 1; g_fg_fi = fi; g_fg_bad = 0; g_fg_warm = 0;
     fg_set_front(FG_SETS - 1);   // the least recently used set makes room at the front
-    g_fg_sets[0] = (struct fg_set){{key[0], key[1], key[2], (NSUInteger)mv}, fi, dep, mot, mv ? g_fg_tiles : nil, mv ? g_fg_still : nil, mv ? g_fg_keep : nil, mv ? g_fg_pmask : nil, 1};
+    g_fg_sets[0] = (struct fg_set){{key[0], key[1], key[2], (NSUInteger)mv}, fi, dep, mot, mv ? g_fg_tiles : nil, mv ? g_fg_still : nil, mv ? g_fg_keep : nil, mv ? g_fg_pmask : nil, mv ? g_fg_tiles2 : nil, mv ? g_fg_left : nil, mv ? g_fg_fix : nil, 1};
     g_fgi_made++;
     fg_ensure_heap();   // nvn_fg.inc: timestamps around each interpolation, for its GPU time
     MLOG("frame generation: MetalFX frame interpolator %lux%lu format %lu (depth and motion %lux%lu%s), made in %.1f ms", (unsigned long)col.width, (unsigned long)col.height,
@@ -44988,7 +45087,7 @@ static void fg_luma(id<MTL4CommandBuffer> cb, int k) {
     id<MTLTexture> col = g_snap[k].tex, l = g_snap[k].lum;
     NSUInteger w = MAX((col.width + 7) / 8, 16), h = MAX((col.height + 7) / 8, 16);
     if (!l || l.width != w || l.height != h) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:w height:h mipmapped:NO];
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];   // the mean, least and greatest luma
         d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         g_snap[k].lum_old = l;   // resident until the slot's next use (snap_take)
         if (!(l = [g_dev newTextureWithDescriptor:d])) { g_snap[k].lum = nil; RED_ONCE(159, "frame generation: no luma texture for the motion"); return; }
@@ -45000,14 +45099,16 @@ static void fg_luma(id<MTL4CommandBuffer> cb, int k) {
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     [ce endEncoding];
 }
-// The motion from slot pk's picture to slot k's into the interpolator's motion texture (fgmv_search, fgmv_pick), in ce after its barrier
+// The motion from slot pk's picture to slot k's into the interpolator's motion texture (fgmv_search, fgmv_smooth, fgmv_pick), in ce after its barrier
 static void fg_motion(id<MTL4ComputeCommandEncoder> ce, int k, int pk) {
     id<MTLTexture> cl = g_snap[k].lum, pl = g_snap[pk].lum;
     [ce setArgumentTable:g_fgmv_args];
     fgmv_bind(ce, FGMV_SEARCH, cl, pl, g_fg_tiles, nil);
     [ce dispatchThreadgroups:MTLSizeMake(g_fg_tiles.width, g_fg_tiles.height, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     fgmv_step(ce);
-    fgmv_bind(ce, FGMV_PICK, cl, pl, g_fg_tiles, g_fg_motion); fgmv_grid(ce, g_fg_motion.width, g_fg_motion.height);
+    fgmv_bind(ce, FGMV_SMOOTH, cl, pl, g_fg_tiles, g_fg_tiles2); fgmv_grid(ce, g_fg_tiles.width, g_fg_tiles.height); fgmv_step(ce);
+    fgmv_bind(ce, FGMV_SMOOTH, cl, pl, g_fg_tiles2, g_fg_tiles); fgmv_grid(ce, g_fg_tiles.width, g_fg_tiles.height); fgmv_step(ce);
+    fgmv_bind(ce, FGMV_PICK, cl, pl, g_fg_tiles, g_fg_motion); fgmv_more(g_fg_left, nil, nil); fgmv_grid(ce, g_fg_motion.width, g_fg_motion.height);
 }
 // After the interpolation: the still detailed pixels of slot k's picture, and still ones near them (a HUD), written over the generated frame (fgmv_still, fgmv_hud, fgmv_keep)
 static void fg_keep(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> gen) {
@@ -45019,7 +45120,11 @@ static void fg_keep(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> gen)
     fgmv_bind(ce, FGMV_STILL, col, prev, g_fg_still, nil); fgmv_grid(ce, g_fg_still.width, g_fg_still.height); fgmv_step(ce);
     fgmv_bind(ce, FGMV_HUD, g_fg_still, g_fg_keep, nil, nil); fgmv_grid(ce, g_fg_keep.width, g_fg_keep.height); fgmv_step(ce);
     fgmv_bind(ce, FGMV_PSTILL, col, prev, prev2, g_fg_pmask); fgmv_grid(ce, col.width, col.height); fgmv_step(ce);
-    fgmv_bind(ce, FGMV_KEEP, col, g_fg_keep, gen, g_fg_pmask); fgmv_grid(ce, gen.width, gen.height);
+    if (fg_fix_on(gen.pixelFormat)) {
+        fgmv_bind(ce, FGMV_FIX, g_snap[k].lum, g_snap[pk].lum, g_fg_motion, g_fg_left); fgmv_more(g_fg_fix, nil, nil); fgmv_grid(ce, g_fg_fix.width, g_fg_fix.height); fgmv_step(ce);
+        fgmv_bind(ce, FGMV_FINISH, col, g_fg_keep, gen, g_fg_pmask); fgmv_more(prev, g_fg_motion, g_fg_fix);
+    } else fgmv_bind(ce, FGMV_KEEP, col, g_fg_keep, gen, g_fg_pmask);
+    fgmv_grid(ce, gen.width, gen.height);
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the present reads gen
     [ce endEncoding];
 }

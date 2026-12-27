@@ -804,7 +804,82 @@ static void *hitch_main(void *arg) {
     }
     return NULL;
 }
+// DM_CPU_SAMPLE=<times a second>[:<s>] (diagnostic): where the graphics threads (the queue replay, the encoder) spend their CPU time, for a phone no profiler can be attached to. Each time,
+// a thread of them that runs is stopped for some microseconds and its place in the app's code counted (cpu_sample.h); in a system library, the place in the app that called it and the
+// library function. Every <s> seconds (60) the counts go to the log as offsets from the app's image, which its symbol table names (tools/prof_log.py)
+#include "cpu_sample.h"
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+static const char *const g_samp_names[CSAMP_THREADS] = {"NVN queue replay", "dm-encode"};
+static int samp_ports(mach_port_t port[CSAMP_THREADS]) {   // the send rights are kept until the next call
+    thread_act_array_t ths = NULL; mach_msg_type_number_t nth = 0; int found = 0;
+    for (int k = 0; k < CSAMP_THREADS; k++) { if (port[k]) mach_port_deallocate(mach_task_self(), port[k]); port[k] = 0; }
+    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS) return 0;
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+        thread_extended_info_data_t ei; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT; int keep = 0;
+        if (thread_info(ths[i], THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c) == KERN_SUCCESS)
+            for (int k = 0; k < CSAMP_THREADS; k++) if (!port[k] && !strncmp(ei.pth_name, g_samp_names[k], sizeof ei.pth_name)) { port[k] = ths[i]; keep = 1; found++; break; }
+        if (!keep) mach_port_deallocate(mach_task_self(), ths[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)ths, nth * sizeof *ths);
+    return found;
+}
+static void *samp_main(void *arg) {
+    pthread_setname_np("dm cpu sample"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    const char *e = arg, *c = strchr(e, ':'); long hz = atoi(e); if (hz > 2000) hz = 2000; uint64_t every = (uint64_t)(c && atoi(c + 1) > 0 ? atoi(c + 1) : 60) * 1000000000ull;
+    unsigned long tsize = 0; const uint64_t base = (uint64_t)(uintptr_t)&_mh_execute_header; if (!getsegmentdata(&_mh_execute_header, "__TEXT", &tsize)) tsize = 0;
+    static csamp_table tab; static uint64_t sys[CSAMP_SYS]; static uint32_t sysn[CSAMP_SYS]; mach_port_t port[CSAMP_THREADS] = {0}; int np = 0;
+    uint64_t next = now_ns() + every, look = 0; uint32_t ticks = 0, run[CSAMP_THREADS] = {0};
+    for (;;) {
+        { struct timespec ts = {0, 1000000000l / hz}; nanosleep(&ts, 0); }
+        uint64_t now = now_ns();
+        if (now >= look) { np = samp_ports(port); look = now + (np == CSAMP_THREADS ? 30000000000ull : 2000000000ull); }
+        ticks++;
+        for (int k = 0; k < CSAMP_THREADS; k++) {
+            thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (!port[k] || thread_info(port[k], THREAD_BASIC_INFO, (thread_info_t)&bi, &n) != KERN_SUCCESS || bi.run_state != TH_STATE_RUNNING) continue;
+            uint64_t pc = 0, lr = 0, at = 0;
+            if (thread_suspend(port[k]) != KERN_SUCCESS) continue;
+            arm_thread_state64_t st; n = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(port[k], ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+                pc = __darwin_arm_thread_state64_get_pc(st); lr = __darwin_arm_thread_state64_get_lr(st); uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
+                if (pc - base < tsize) at = pc;
+                else if (lr - base < tsize) at = lr;
+                else for (int d = 0; d < 12 && fp; d++) { uint64_t fr[2]; vm_size_t got = 0;
+                    if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) || got != 16 || fr[0] <= fp) break;
+                    if (fr[1] - base < tsize) { at = fr[1]; break; }
+                    fp = fr[0]; }
+            }
+            thread_resume(port[k]);
+            if (!pc) continue;
+            run[k]++;
+            csamp_add(&tab, csamp_key(k, at != pc, at ? at - base : 0));
+            if (at != pc) { Dl_info di; uint64_t f = dladdr((void *)pc, &di) && di.dli_saddr ? (uint64_t)di.dli_saddr : pc & ~0xfffull;   // after the resume: dladdr takes a lock
+                for (int i = 0; i < CSAMP_SYS; i++) { if (sys[i] == f || !sysn[i]) { sys[i] = f; sysn[i]++; break; } } }
+        }
+        if (now < next) continue;
+        next = now + every;
+        LOG("[prof] frame %llu: %u looks, running: %s %u, %s %u; %u places, %u lost", (unsigned long long)dm_nvn_frame_count(), ticks, g_samp_names[0], run[0], g_samp_names[1], run[1], tab.n, tab.lost);
+        csamp_sort(&tab);
+        char line[900]; for (uint32_t i = 0; i < tab.n;) { i = csamp_line(&tab, i, line, sizeof line); LOG("[prof] at %s", line); }
+        size_t q = 0; line[0] = 0;
+        for (int i = 0; i < CSAMP_SYS && sysn[i]; i++) { if (sysn[i] < 5) continue;
+            Dl_info di = {0}; int ok = dladdr((void *)sys[i], &di) != 0; const char *nm = ok && di.dli_sname && strcmp(di.dli_sname, "<redacted>") ? di.dli_sname : NULL, *im = ok && di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
+            int w = nm ? snprintf(line + q, sizeof line - q, " %.40s*%u", nm, sysn[i]) : snprintf(line + q, sizeof line - q, " %.30s+%#lx*%u", im ? im + 1 : "?", (unsigned long)(sys[i] - (uint64_t)di.dli_fbase), sysn[i]);
+            if (w > 0) q += (size_t)w;
+            if (q > sizeof line - 80) { LOG("[prof] in%s", line); q = 0; line[0] = 0; } }
+        if (q) LOG("[prof] in%s", line);
+        csamp_clear(&tab); memset(sys, 0, sizeof sys); memset(sysn, 0, sizeof sysn); memset(run, 0, sizeof run); ticks = 0;
+    }
+    return NULL;
+}
+static void samp_init(void) {
+    const char *e = getenv("DM_CPU_SAMPLE"); if (!e || atoi(e) <= 0) return;
+    pthread_t th; if (pthread_create(&th, NULL, samp_main, (void *)e)) return;
+    pthread_detach(th); LOG("DM_CPU_SAMPLE=%s: where the graphics threads run is counted that many times a second", e);
+}
 static void hitch_init(void) {
+    samp_init();
     const char *e = getenv("DM_HITCH_DUMP"); if (!e || atoi(e) <= 0) return;
     pthread_t th; pthread_create(&th, NULL, hitch_main, (void *)e); pthread_detach(th);
     LOG("DM_HITCH_DUMP=%s: host and guest threads are logged when no frame is presented for that many ms", e);

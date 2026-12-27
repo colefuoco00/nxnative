@@ -40,6 +40,8 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/app/derived/Build/Products/Release-iphoneos"
           rm -rf DmIOS.app/romfs DmIOS.app/msl
+          # Which source line each place of the graphics code comes from, for DM_CPU_SAMPLE's counts; the app does without it
+          python3 "$GITHUB_WORKSPACE/dm/ios/tools/line_table.py" DmIOS.app/DmIOS "$GITHUB_WORKSPACE/DmIOS-lines.tsv.gz" || echo "::warning::no line table"
           # An ad-hoc signature that names what the app asks iOS for: a sideloader replaces the signature and keeps the requests (build_ipa.sh)
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
             '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/><key>com.apple.developer.kernel.extended-virtual-addressing</key><true/></dict></plist>' > "$RUNNER_TEMP/app.entitlements"
@@ -53,6 +55,7 @@ jobs:
           name: iphone-app-blank
           path: |
             DmIOS-blank.zip
+            DmIOS-lines.tsv.gz
             dm.xcconfig
             dm/ios/tools/layouts.json
           retention-days: 7
